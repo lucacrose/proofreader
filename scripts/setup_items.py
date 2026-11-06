@@ -16,7 +16,10 @@ def fetch_all_ids():
         r_roli = requests.get("https://www.rolimons.com/itemapi/itemdetails")
         roli_data = r_roli.json()["items"]
         for item_id, details in roli_data.items():
-            unique_items[int(item_id)] = details[0]
+            unique_items[int(item_id)] = {
+                "name": details[0],
+                "type": "Asset"
+            }
     except Exception as e:
         print(f"Rolimons fetch failed: {e}")
     
@@ -31,7 +34,12 @@ def fetch_all_ids():
         for item in data.get("data", []):
             item_id = int(item["id"])
             if item_id not in unique_items:
-                unique_items[item_id] = item["name"]
+                item_type = item.get("itemType")
+
+                unique_items[item_id] = {
+                    "name": item["name"],
+                    "type": "BundleThumbnail" if item_type == "Bundle" else "Asset"
+                }
 
         cursor = data.get("nextPageCursor")
         if not cursor: break
@@ -41,56 +49,106 @@ def fetch_all_ids():
 
 def _download_single_image(thumb, pbar):
     target_id = thumb["targetId"]
-    img_url = thumb["imageUrl"]
+    img_url = thumb.get("imageUrl")
     img_path = THUMBNAILS_DIR / f"{target_id}.png"
-    
-    if not img_path.exists() and thumb.get("state") == "Completed":
+
+    if not img_path.exists() and thumb.get("state") == "Completed" and img_url:
         try:
-            img_data = requests.get(img_url, timeout=10).content
+            response = requests.get(img_url, timeout=15)
+            response.raise_for_status()
+
             with open(img_path, "wb") as f:
-                f.write(img_data)
-        except Exception:
-            pass
-    
+                f.write(response.content)
+
+        except Exception as e:
+            print(f"Failed to download {target_id}: {e}")
+
     pbar.update(1)
 
-def download_thumbnails(item_ids):
-    id_list = list(item_ids)
-    to_download = [tid for tid in id_list if not (THUMBNAILS_DIR / f"{tid}.png").exists()]
-    
+def download_thumbnails(items):
+    to_download = [
+        item for item in items
+        if not (THUMBNAILS_DIR / f"{item['id']}.png").exists()
+    ]
+
     if not to_download:
         print("✅ All thumbnails already exist.")
         return
-    
+
     all_thumbs = []
     print(f"📡 Fetching metadata for {len(to_download)} items...")
 
     for i in tqdm(range(0, len(to_download), 100), desc="Metadata"):
-        batch = to_download[i : i + 100]
-        ids_str = ",".join(map(str, batch))
-        url = f"https://thumbnails.roblox.com/v1/assets?assetIds={ids_str}&size=420x420&format=Png&isCircular=false"
-        
+        batch = to_download[i:i + 100]
+
+        requests_data = [
+            {
+                "requestId": (
+                    f"{item['id']}::{item['type']}:420x420:webp:regular:::false:false"
+                ),
+                "type": item["type"],
+                "targetId": item["id"],
+                "token": "",
+                "format": "webp",
+                "size": "420x420",
+                "version": ""
+            }
+            for item in batch
+        ]
+
         try:
-            resp = requests.get(url).json()
-            all_thumbs.extend(resp.get("data", []))
+            resp = requests.post(
+                "https://thumbnails.roblox.com/v1/batch",
+                json=requests_data,
+                headers={"Accept": "application/json"},
+                timeout=30
+            )
+            resp.raise_for_status()
+            all_thumbs.extend(resp.json().get("data", []))
+
         except Exception as e:
-            print(f"Error: {e}")
-    
+            print(f"Batch request failed: {e}")
+
     print(f"💾 Downloading {len(all_thumbs)} images...")
 
     with tqdm(total=len(all_thumbs), desc="Downloading") as pbar:
         with ThreadPoolExecutor(max_workers=15) as executor:
-            [executor.submit(_download_single_image, thumb, pbar) for thumb in all_thumbs]
+            list(
+                executor.map(
+                    lambda thumb: _download_single_image(thumb, pbar),
+                    all_thumbs
+                )
+            )
 
     print("✨ Finished!")
 
-def save_database(unique_items):
-    out = [{"id": int(k), "name": v} for k, v in unique_items.items()]
-    with open(DB_PATH, "w") as f:
-        json.dump(out, f, separators=(',', ':'))
-    print(f"Database saved to {DB_PATH}")
+def append_database(unique_items):
+    if os.path.exists(DB_PATH):
+        with open(DB_PATH, "r") as f:
+            existing = json.load(f)
+    else:
+        existing = []
 
-    return out
+    existing_ids = {item["id"] for item in existing}
+    appended = 0
+
+    for k, v in unique_items.items():
+        item_id = int(k)
+        if item_id not in existing_ids:
+            existing.append({
+                "id": item_id,
+                "name": v["name"],
+                "type": v["type"]
+            })
+            existing_ids.add(item_id)
+            appended += 1
+
+    with open(DB_PATH, "w") as f:
+        json.dump(existing, f, separators=(',', ':'))
+
+    print(f"Appended: {appended} | Total: {len(existing)}")
+
+    return existing
 
 def organize_files(id_to_name):
     os.makedirs(TRAIN_THUMBNAILS_DIR, exist_ok=True)
@@ -108,10 +166,10 @@ def organize_files(id_to_name):
 if __name__ == "__main__":
     all_items = fetch_all_ids()
 
-    database = save_database(all_items)
+    database = append_database(all_items)
 
-    organize_files(database)
+    download_thumbnails(database)
 
-    download_thumbnails(all_items.keys())
+    organize_files({str(item["id"]): item["name"] for item in database})
     
     print("Setup Complete! Your repo is now populated with data assets.")
