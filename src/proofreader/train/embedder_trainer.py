@@ -77,6 +77,63 @@ class CropDataset(Dataset):
         return tensor, label
 
 
+class RandomUIOcclusion:
+    """Apply synthetic Roblox hover-tooltip slabs and corner badges during embedder training."""
+
+    def __init__(self, p: float = 0.45):
+        self.p = p
+        self._colors = (
+            (25, 27, 29),
+            (35, 37, 39),
+            (43, 45, 48),
+            (18, 18, 22),
+            (255, 255, 255),
+            (242, 244, 245),
+            (227, 229, 231),
+        )
+
+    def __call__(self, img: Image.Image) -> Image.Image:
+        if random.random() >= self.p:
+            return img
+        w, h = img.size
+        arr = np.array(img, dtype=np.float32)
+        n_rects = 1 if random.random() < 0.78 else 2
+        for _ in range(n_rects):
+            bg = np.array(random.choice(self._colors), dtype=np.float32)
+            alpha = random.uniform(0.82, 1.0)
+            mode = random.choice(("edge_h", "edge_w", "corner", "band"))
+            if mode == "edge_h":
+                frac = random.uniform(0.22, 0.50)
+                if random.random() < 0.5:
+                    y1, y2 = 0, max(1, int(round(h * frac)))
+                else:
+                    y1, y2 = min(h - 1, int(round(h * (1.0 - frac)))), h
+                x1, x2 = 0, w
+            elif mode == "edge_w":
+                frac = random.uniform(0.22, 0.50)
+                if random.random() < 0.5:
+                    x1, x2 = 0, max(1, int(round(w * frac)))
+                else:
+                    x1, x2 = min(w - 1, int(round(w * (1.0 - frac)))), w
+                y1, y2 = 0, h
+            elif mode == "corner":
+                fw = random.uniform(0.30, 0.60)
+                fh = random.uniform(0.28, 0.55)
+                rw, rh = max(2, int(round(w * fw))), max(2, int(round(h * fh)))
+                x1 = 0 if random.random() < 0.5 else w - rw
+                y1 = 0 if random.random() < 0.5 else h - rh
+                x2, y2 = x1 + rw, y1 + rh
+            else:
+                # Internal tooltip bar covering 22-45% height
+                bh = max(2, int(round(h * random.uniform(0.22, 0.45))))
+                y1 = random.randint(0, max(0, h - bh))
+                y2 = y1 + bh
+                x1 = random.randint(0, max(0, w // 5))
+                x2 = random.randint(min(w, (4 * w) // 5), w)
+            arr[y1:y2, x1:x2] = alpha * bg + (1.0 - alpha) * arr[y1:y2, x1:x2]
+        return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
+
+
 class MetricEmbedder(nn.Module):
     """Lightweight vision backbone with Linear + BatchNorm + L2-normalized embedding head."""
 
@@ -86,6 +143,7 @@ class MetricEmbedder(nn.Module):
         embedding_dim: int = 256,
         input_size: int = 224,
         pretrained: bool = True,
+        use_gem: bool = False,
     ):
         super().__init__()
         import timm
@@ -93,11 +151,16 @@ class MetricEmbedder(nn.Module):
         self.backbone_name = backbone_name
         self.embedding_dim = embedding_dim
         self.input_size = input_size
-        self.backbone = timm.create_model(backbone_name, pretrained=pretrained, num_classes=0)
+        self.use_gem = use_gem
+        kwargs: dict[str, Any] = {"pretrained": pretrained, "num_classes": 0}
+        if use_gem:
+            kwargs["global_pool"] = ""
+        self.backbone = timm.create_model(backbone_name, **kwargs)
         with torch.no_grad():
             was_training = self.backbone.training
             self.backbone.eval()
-            in_features = int(self.backbone(torch.zeros(1, 3, input_size, input_size)).shape[-1])
+            sample = self.backbone(torch.zeros(1, 3, input_size, input_size))
+            in_features = int(sample.shape[1]) if sample.ndim == 4 else int(sample.shape[-1])
             self.backbone.train(was_training)
 
         self.head = nn.Sequential(
@@ -111,6 +174,12 @@ class MetricEmbedder(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         feats = self.backbone(x)
+        if feats.ndim == 4:
+            if self.use_gem:
+                # RMS/GeM p=2 pooling uses Mul+ReduceMean+Sqrt (zero Pow ops -> <=6 Casts in FP16)
+                feats = torch.sqrt((feats * feats).clamp(min=1e-6).mean(dim=(-2, -1)))
+            else:
+                feats = feats.mean(dim=(-2, -1))
         emb = self.head(feats)
         return F.normalize(emb, p=2, dim=-1)
 
@@ -161,9 +230,10 @@ def build_transforms(
     input_size: int,
     mean: tuple[float, ...],
     std: tuple[float, ...],
+    use_occlusion: bool = False,
 ) -> tuple[transforms.Compose, transforms.Compose]:
     # Note: RandomHorizontalFlip is intentionally omitted because UI/items are asymmetric.
-    train_tf = transforms.Compose([
+    aug_ops: list[Any] = [
         transforms.Resize((input_size, input_size), interpolation=transforms.InterpolationMode.BICUBIC),
         transforms.RandomApply([
             transforms.RandomChoice([
@@ -172,6 +242,10 @@ def build_transforms(
             ]),
             transforms.Resize((input_size, input_size)),
         ], p=0.30),
+    ]
+    if use_occlusion:
+        aug_ops.append(RandomUIOcclusion(p=0.45))
+    aug_ops.extend([
         RandomJPEGCompression(quality_min=45, quality_max=92, p=0.35),
         transforms.RandomApply([
             transforms.GaussianBlur(kernel_size=(3, 5), sigma=(0.1, 1.5)),
@@ -181,6 +255,7 @@ def build_transforms(
         transforms.ToTensor(),
         transforms.Normalize(mean, std),
     ])
+    train_tf = transforms.Compose(aug_ops)
 
     val_tf = transforms.Compose([
         transforms.Resize((input_size, input_size), interpolation=transforms.InterpolationMode.BICUBIC),
@@ -195,18 +270,23 @@ def stratified_split(
     catalog_ids: list[int],
     val_fraction: float = 0.10,
     seed: int = 42,
+    exclude_stems: set[str] | None = None,
 ) -> tuple[list[tuple[Path, int]], list[tuple[Path, int]], dict[int, int]]:
     """Perform a stratified per-class split BEFORE applying dataset transforms."""
     rng = random.Random(seed)
     id_to_idx = {item_id: idx for idx, item_id in enumerate(catalog_ids)}
     train_samples: list[tuple[Path, int]] = []
     val_samples: list[tuple[Path, int]] = []
+    excl = exclude_stems or set()
 
     for item_id in catalog_ids:
         cls_dir = classification_dir / str(item_id)
         if not cls_dir.is_dir():
             continue
-        files = sorted(p for p in cls_dir.iterdir() if p.is_file())
+        files = sorted(
+            p for p in cls_dir.iterdir()
+            if p.is_file() and "_".join(p.stem.split("_")[:2]) not in excl
+        )
         if not files:
             continue
         rng.shuffle(files)
@@ -276,8 +356,9 @@ def build_prototype_bank(
     device: torch.device,
     thumb_weight: float = 0.20,
     num_workers: int = 4,
+    subcenters: int = 2,
 ) -> np.ndarray:
-    """Compute final L2-normalized 2-subcenter prototypes (dark/light) for all items."""
+    """Compute final L2-normalized K-subcenter prototypes (dark/light[/occluded]) for all items."""
     model.eval()
     dark_bank, light_bank = compute_clean_thumbnail_prototypes(
         model, catalog_ids, thumbnails_dir, val_tf, device
@@ -285,9 +366,12 @@ def build_prototype_bank(
     clean_bank = F.normalize(0.5 * dark_bank + 0.5 * light_bank, p=2, dim=-1)
     dim = model.embedding_dim
 
-    # Sub-center 0 = dark UI polarity (< 128 border luminance), sub-center 1 = light UI polarity (>= 128)
+    # Sub-center 0 = dark UI polarity (< 128 border luminance), sub-center 1 = light UI polarity (>= 128),
+    # optional sub-center 2 = partial-occluded center crop view
     polar_sums = torch.zeros((2, len(catalog_ids), dim), dtype=torch.float32)
     polar_counts = torch.zeros((2, len(catalog_ids)), dtype=torch.float32)
+    occ_sums = torch.zeros((len(catalog_ids), dim), dtype=torch.float32) if subcenters >= 3 else None
+    occ_counts = torch.zeros(len(catalog_ids), dtype=torch.float32) if subcenters >= 3 else None
     all_sums = torch.zeros((len(catalog_ids), dim), dtype=torch.float32)
     all_counts = torch.zeros(len(catalog_ids), dtype=torch.float32)
 
@@ -317,6 +401,15 @@ def build_prototype_bank(
         is_light_flags = (border_vals.mean(dim=1) >= 128.0).tolist()
 
         embs = model(imgs.to(device, non_blocking=True)).cpu()
+        if occ_sums is not None:
+            # Deterministic half-occluded view (bottom 38% masked) so subcenter 2 specializes on partial crops
+            occ_imgs = imgs.clone()
+            h_img = occ_imgs.shape[2]
+            occ_imgs[:, :, int(round(h_img * 0.62)) :, :] = 0.0
+            occ_embs = model(occ_imgs.to(device, non_blocking=True)).cpu()
+            for o_emb, lbl in zip(occ_embs, labels.tolist()):
+                occ_sums[lbl] += o_emb
+                occ_counts[lbl] += 1.0
         for emb, lbl, is_light in zip(embs, labels.tolist(), is_light_flags):
             pol = 1 if is_light else 0
             polar_sums[pol, lbl] += emb
@@ -324,7 +417,8 @@ def build_prototype_bank(
             all_sums[lbl] += emb
             all_counts[lbl] += 1.0
 
-    final_bank = torch.empty((len(catalog_ids), 2, dim), dtype=torch.float32)
+    out_k = max(2, subcenters)
+    final_bank = torch.empty((len(catalog_ids), out_k, dim), dtype=torch.float32)
     for idx in range(len(catalog_ids)):
         has_fallback_clean = float(clean_bank[idx].norm().item()) > 1e-6
         has_any_crops = all_counts[idx].item() > 0
@@ -362,6 +456,22 @@ def build_prototype_bank(
                 final_bank[idx, pol] = clean_proto
             else:
                 final_bank[idx, pol] = torch.zeros(dim, dtype=torch.float32)
+
+        if occ_sums is not None and occ_counts is not None:
+            for k in range(2, out_k):
+                has_occ = occ_counts[idx].item() > 0
+                if has_occ:
+                    occ_proto = F.normalize(occ_sums[idx] / occ_counts[idx], p=2, dim=0)
+                    if has_fallback_clean:
+                        final_bank[idx, k] = F.normalize(0.20 * clean_bank[idx] + 0.80 * occ_proto, p=2, dim=0)
+                    else:
+                        final_bank[idx, k] = occ_proto
+                elif overall_mean is not None:
+                    final_bank[idx, k] = overall_mean
+                elif has_fallback_clean:
+                    final_bank[idx, k] = clean_bank[idx]
+                else:
+                    final_bank[idx, k] = torch.zeros(dim, dtype=torch.float32)
 
     return final_bank.numpy().astype(np.float16)
 
@@ -427,6 +537,9 @@ def train_embedder(
     arcface_margin: float = 0.30,
     arcface_scale: float = 30.0,
     subcenters: int = 2,
+    use_gem: bool = False,
+    use_occlusion: bool = False,
+    artifact_tag: str | None = None,
     warmup_epochs: int = 1,
     patience: int = 4,
     num_workers: int = 4,
@@ -437,14 +550,23 @@ def train_embedder(
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     out_dir = output_dir or (ASSETS_PATH / "weights")
     out_dir.mkdir(parents=True, exist_ok=True)
+    save_name = artifact_tag or backbone_name
 
     with open(DB_PATH, "r", encoding="utf-8") as f:
         item_db = json.load(f)
     catalog_ids = sorted({int(item["id"]) for item in item_db})
 
+    eval_stems: set[str] = set()
+    for eval_sub in ("eval_cal", "eval_test"):
+        ev_manifest = DATASET_ROOT / eval_sub / "annotations_val.jsonl"
+        if ev_manifest.exists():
+            for ln in ev_manifest.read_text(encoding="utf-8").splitlines():
+                if ln.strip():
+                    eval_stems.add(Path(json.loads(ln)["image"]).stem)
+
     cls_dir = DATASET_ROOT / "classification"
     train_samples, val_samples, _ = stratified_split(
-        cls_dir, catalog_ids, val_fraction=0.10, seed=seed
+        cls_dir, catalog_ids, val_fraction=0.10, seed=seed, exclude_stems=eval_stems
     )
     if not train_samples or not val_samples:
         raise RuntimeError(f"Insufficient classification crops found in {cls_dir}")
@@ -454,6 +576,7 @@ def train_embedder(
         embedding_dim=embedding_dim,
         input_size=input_size,
         pretrained=True,
+        use_gem=use_gem,
     ).to(device)
     arcface = SubCenterArcFaceHead(
         num_classes=len(catalog_ids),
@@ -463,7 +586,7 @@ def train_embedder(
         margin=arcface_margin,
     ).to(device)
 
-    train_tf, val_tf = build_transforms(input_size, model.mean, model.std)
+    train_tf, val_tf = build_transforms(input_size, model.mean, model.std, use_occlusion=use_occlusion)
 
     # Initialize sub-center prototypes from clean 420x420 official thumbnails
     dark_init, light_init = compute_clean_thumbnail_prototypes(
@@ -516,7 +639,7 @@ def train_embedder(
 
     best_top1 = -1.0
     best_metrics: dict[str, Any] = {}
-    best_ckpt_path = out_dir / f"embedder_{backbone_name}.pt"
+    best_ckpt_path = out_dir / f"embedder_{save_name}.pt"
     no_improve = 0
     t_start = time.perf_counter()
 
@@ -570,6 +693,7 @@ def train_embedder(
                     "backbone_name": backbone_name,
                     "embedding_dim": embedding_dim,
                     "input_size": input_size,
+                    "use_gem": use_gem,
                     "mean": model.mean,
                     "std": model.std,
                     "logit_scale": arcface_scale,
@@ -597,12 +721,13 @@ def train_embedder(
         val_tf=val_tf,
         device=device,
         num_workers=num_workers,
+        subcenters=subcenters,
     )
     blended_metrics = evaluate_loader(
         model, torch.from_numpy(proto_bank.astype(np.float32)), val_loader, device
     )
 
-    proto_path = out_dir / f"prototypes_{backbone_name}.npz"
+    proto_path = out_dir / f"prototypes_{save_name}.npz"
     np.savez(
         proto_path,
         embeddings=proto_bank,
@@ -638,6 +763,10 @@ def main():
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--backbone-lr", type=float, default=1e-4)
     parser.add_argument("--head-lr", type=float, default=1e-3)
+    parser.add_argument("--subcenters", type=int, default=2)
+    parser.add_argument("--gem", action="store_true")
+    parser.add_argument("--occlusion", action="store_true")
+    parser.add_argument("--tag", type=str, default=None)
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--output-dir", type=Path, default=None)
     parser.add_argument("--seed", type=int, default=42)
@@ -651,6 +780,10 @@ def main():
         batch_size=args.batch_size,
         backbone_lr=args.backbone_lr,
         head_lr=args.head_lr,
+        subcenters=args.subcenters,
+        use_gem=args.gem,
+        use_occlusion=args.occlusion,
+        artifact_tag=args.tag,
         num_workers=args.num_workers,
         output_dir=args.output_dir,
         seed=args.seed,

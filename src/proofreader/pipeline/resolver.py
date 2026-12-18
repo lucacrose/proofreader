@@ -118,11 +118,142 @@ def _sort_reading_order(cards: list[ResolvedCard], row_tolerance: float) -> list
 
 
 class SpatialResolver:
-    """Header-first, scale-invariant spatial organizer with 1-to-1 child matching."""
+    """Header-first, scale-invariant spatial organizer with 1-to-1 child matching and grid-prior recovery."""
 
-    def __init__(self, nms_iou: float = 0.5, child_min_ioa: float = 0.5):
+    _DEFAULT_THUMB_REL = (0.021, 0.000, 0.958, 0.625)
+    _DEFAULT_NAME_REL = (0.103, 0.608, 0.882, 0.207)
+    _DEFAULT_ROBUX_VAL_REL = (0.850, 0.160, 0.140, 0.640)
+
+    def __init__(
+        self,
+        nms_iou: float = 0.5,
+        child_min_ioa: float = 0.5,
+        recover_missing_rois: bool = False,
+    ):
         self.nms_iou = nms_iou
         self.child_min_ioa = child_min_ioa
+        self.recover_missing_rois = recover_missing_rois
+
+    @staticmethod
+    def _is_valid_gap_split(below_sorted: list[Detection], split_idx: int) -> bool:
+        """Prevent splitting solely between a side's cards and its own trailing robux_line."""
+        above = below_sorted[: split_idx + 1]
+        below = below_sorted[split_idx + 1 :]
+        if any(p.label == "item_card" for p in below):
+            return True
+        has_robux_above = any(p.label == "robux_line" for p in above)
+        has_robux_below = any(p.label == "robux_line" for p in below)
+        return has_robux_above and has_robux_below
+
+    @staticmethod
+    def _clip_det(
+        cls_id: int,
+        label: str,
+        box: tuple[int, int, int, int],
+        image_size: Optional[tuple[int, int]],
+        confidence: float = 0.0,
+    ) -> Optional[Detection]:
+        x1, y1, x2, y2 = box
+        if image_size is not None and image_size[0] > 0 and image_size[1] > 0:
+            iw, ih = int(image_size[0]), int(image_size[1])
+            x1 = max(0, min(iw - 1, x1))
+            y1 = max(0, min(ih - 1, y1))
+            x2 = max(x1 + 1, min(iw, x2))
+            y2 = max(y1 + 1, min(ih, y2))
+        else:
+            iw, ih = max(1, x2), max(1, y2)
+        if (x2 - x1) < 4 or (y2 - y1) < 4:
+            return None
+        return Detection(
+            class_id=cls_id,
+            label=label,
+            confidence=confidence,
+            bbox_xyxy=(x1, y1, x2, y2),
+            bbox_norm=(x1 / float(iw), y1 / float(ih), x2 / float(iw), y2 / float(ih)),
+        )
+
+    @staticmethod
+    def _apply_rel_box(
+        parent_box: tuple[int, int, int, int], rel: tuple[float, float, float, float]
+    ) -> tuple[int, int, int, int]:
+        px1, py1, px2, py2 = parent_box
+        pw = max(1.0, float(px2 - px1))
+        ph = max(1.0, float(py2 - py1))
+        rx, ry, rw, rh = rel
+        return (
+            int(round(px1 + rx * pw)),
+            int(round(py1 + ry * ph)),
+            int(round(px1 + (rx + rw) * pw)),
+            int(round(py1 + (ry + rh) * ph)),
+        )
+
+    @staticmethod
+    def _admit_intra_panel(
+        detections: list[Detection], anchor_conf: float
+    ) -> list[Detection]:
+        """Keep all >= anchor_conf anchors plus [0.12, anchor_conf) detections strictly within panel bounds."""
+        anchors = [d for d in detections if d.confidence >= anchor_conf]
+        low_cands = [d for d in detections if d.confidence < anchor_conf]
+        if not low_cands:
+            return anchors
+        panel_boxes = [
+            d for d in anchors if d.label in ("item_card", "robux_line", "outgoing_header", "incoming_header")
+        ]
+        if not panel_boxes:
+            return anchors
+
+        px1 = min(d.bbox_xyxy[0] for d in panel_boxes)
+        py1 = min(d.bbox_xyxy[1] for d in panel_boxes)
+        px2 = max(d.bbox_xyxy[2] for d in panel_boxes)
+        py2 = max(d.bbox_xyxy[3] for d in panel_boxes)
+
+        anchor_cards = [d for d in anchors if d.label == "item_card"]
+        med_cw = float(statistics.median([max(1, c.bbox_xyxy[2] - c.bbox_xyxy[0]) for c in anchor_cards])) if anchor_cards else max(80.0, 0.15 * (px2 - px1))
+        med_ch = float(statistics.median([max(1, c.bbox_xyxy[3] - c.bbox_xyxy[1]) for c in anchor_cards])) if anchor_cards else max(80.0, 0.25 * (py2 - py1))
+        anchor_lines = [d for d in anchors if d.label == "robux_line"]
+
+        # Grid envelope covers up to ~4 card columns & full two-sided trade stack
+        env_x1 = px1 - 0.6 * med_cw
+        env_y1 = py1 - 0.35 * med_ch
+        env_x2 = max(float(px2) + 1.2 * med_cw, px1 + 4.2 * med_cw)
+        env_y2 = max(float(py2) + 1.3 * med_ch, py1 + 2.6 * med_ch)
+
+        admitted = list(anchors)
+        all_card_parents = list(anchor_cards)
+        # First admit intra-panel low-conf item_cards & robux_lines so child matching can pair them too
+        for d in sorted(low_cands, key=lambda x: x.confidence, reverse=True):
+            cx = 0.5 * (d.bbox_xyxy[0] + d.bbox_xyxy[2])
+            cy = 0.5 * (d.bbox_xyxy[1] + d.bbox_xyxy[3])
+            bw = max(1, d.bbox_xyxy[2] - d.bbox_xyxy[0])
+            bh = max(1, d.bbox_xyxy[3] - d.bbox_xyxy[1])
+            if d.label == "item_card" and anchor_cards:
+                if (
+                    env_x1 <= cx <= env_x2
+                    and env_y1 <= cy <= env_y2
+                    and 0.45 * med_cw <= bw <= 1.75 * med_cw
+                    and 0.45 * med_ch <= bh <= 1.75 * med_ch
+                    and not any(compute_iou(d.bbox_xyxy, ac.bbox_xyxy) > 0.35 for ac in all_card_parents)
+                ):
+                    admitted.append(d)
+                    all_card_parents.append(d)
+            elif d.label == "robux_line":
+                if (
+                    px1 - 0.3 * med_cw <= cx <= max(float(px2), px1 + 4.5 * med_cw)
+                    and py1 <= cy <= env_y2 + 0.5 * med_ch
+                    and not any(compute_iou(d.bbox_xyxy, al.bbox_xyxy) > 0.35 for al in anchor_lines)
+                ):
+                    admitted.append(d)
+                    anchor_lines.append(d)
+
+        # Then admit low-conf child boxes cleanly inside parent cards / robux lines
+        for d in low_cands:
+            if d.label in ("item_thumb", "item_name"):
+                if any(compute_ioa(d.bbox_xyxy, c.bbox_xyxy) > 0.45 for c in all_card_parents):
+                    admitted.append(d)
+            elif d.label == "robux_value":
+                if any(compute_ioa(d.bbox_xyxy, ln.bbox_xyxy) > 0.45 for ln in anchor_lines):
+                    admitted.append(d)
+        return admitted
 
     def _determine_split(
         self,
@@ -155,15 +286,17 @@ class SpatialResolver:
                 y_centers = [_center_y(p) for p in below]
                 best_gap = 0.0
                 best_split = 0.0
+                best_idx = -1
                 for idx in range(len(y_centers) - 1):
                     gap = y_centers[idx + 1] - y_centers[idx]
-                    if gap > best_gap:
+                    if gap > best_gap and self._is_valid_gap_split(below, idx):
                         best_gap = gap
                         best_split = (y_centers[idx] + y_centers[idx + 1]) / 2.0
-                if best_gap > gap_threshold:
+                        best_idx = idx
+                if best_idx >= 0 and best_gap > gap_threshold:
                     return best_split, "gap_heuristic"
 
-            # No large gap below outgoing_header -> treat as outgoing-only trade
+            # No valid large split below outgoing_header -> treat as outgoing-only trade
             fallback_bottom = float(image_height) if image_height > 0 else (
                 max((float(p.bbox_xyxy[3]) for p in parents), default=out_y1) + 1.0
             )
@@ -175,12 +308,14 @@ class SpatialResolver:
             y_centers = [_center_y(p) for p in sorted_parents]
             best_gap = 0.0
             best_split = 0.0
+            best_idx = -1
             for idx in range(len(y_centers) - 1):
                 gap = y_centers[idx + 1] - y_centers[idx]
-                if gap > best_gap:
+                if gap > best_gap and self._is_valid_gap_split(sorted_parents, idx):
                     best_gap = gap
                     best_split = (y_centers[idx] + y_centers[idx + 1]) / 2.0
-            if best_gap > gap_threshold:
+                    best_idx = idx
+            if best_idx >= 0 and best_gap > gap_threshold:
                 return best_split, "gap_heuristic"
 
         # Single cluster (or empty) without headers: scale-relative midline fallback
@@ -194,8 +329,11 @@ class SpatialResolver:
         self,
         detections: list[Detection],
         image_size: Optional[tuple[int, int]] = None,
+        anchor_conf: Optional[float] = None,
     ) -> ResolvedTradeLayout:
         image_height = image_size[1] if image_size else 0
+        if anchor_conf is not None:
+            detections = self._admit_intra_panel(detections, anchor_conf=anchor_conf)
 
         unique_cards = _deduplicate_by_iou(
             (d for d in detections if d.label == "item_card"),
@@ -238,13 +376,70 @@ class SpatialResolver:
         name_assign = _assign_children_1to1(unique_cards, names, min_ioa=self.child_min_ioa)
         robux_val_assign = _assign_children_1to1(robux_lines, robux_values, min_ioa=self.child_min_ioa)
 
+        thumb_rel = self._DEFAULT_THUMB_REL
+        name_rel = self._DEFAULT_NAME_REL
+        rbx_rel = self._DEFAULT_ROBUX_VAL_REL
+        if self.recover_missing_rois:
+            # Estimate screenshot-specific geometry from detected sibling cards/lines
+            t_rels = []
+            n_rels = []
+            for idx, card in enumerate(unique_cards):
+                cx1, cy1, cx2, cy2 = card.bbox_xyxy
+                cw, ch = max(1.0, float(cx2 - cx1)), max(1.0, float(cy2 - cy1))
+                th = thumb_assign.get(idx)
+                if th is not None:
+                    tx1, ty1, tx2, ty2 = th.bbox_xyxy
+                    t_rels.append(((tx1 - cx1) / cw, (ty1 - cy1) / ch, (tx2 - tx1) / cw, (ty2 - ty1) / ch))
+                nm = name_assign.get(idx)
+                if nm is not None:
+                    nx1, ny1, nx2, ny2 = nm.bbox_xyxy
+                    if (ny1 - cy1) / ch >= 0.45:
+                        n_rels.append(((nx1 - cx1) / cw, (ny1 - cy1) / ch, (nx2 - nx1) / cw, (ny2 - ny1) / ch))
+            if t_rels:
+                thumb_rel = tuple(float(statistics.median(r[k] for r in t_rels)) for k in range(4))
+            if n_rels:
+                name_rel = tuple(float(statistics.median(r[k] for r in n_rels)) for k in range(4))
+            r_rels = []
+            for idx, line in enumerate(robux_lines):
+                val = robux_val_assign.get(idx)
+                if val is not None:
+                    lx1, ly1, lx2, ly2 = line.bbox_xyxy
+                    vx1, vy1, vx2, vy2 = val.bbox_xyxy
+                    lw, lh = max(1.0, float(lx2 - lx1)), max(1.0, float(ly2 - ly1))
+                    r_rels.append(((vx1 - lx1) / lw, (vy1 - ly1) / lh, (vx2 - vx1) / lw, (vy2 - vy1) / lh))
+            if r_rels:
+                rbx_rel = tuple(float(statistics.median(r[k] for r in r_rels)) for k in range(4))
+
         outgoing_cards: list[ResolvedCard] = []
         incoming_cards: list[ResolvedCard] = []
         for idx, card in enumerate(unique_cards):
+            thumb_det = thumb_assign.get(idx)
+            name_det = name_assign.get(idx)
+            if self.recover_missing_rois:
+                cx1, cy1, cx2, cy2 = card.bbox_xyxy
+                cw, ch = max(1, cx2 - cx1), max(1, cy2 - cy1)
+                if thumb_det is None and ch >= 0.85 * cw:
+                    cand_tbox = self._apply_rel_box(card.bbox_xyxy, thumb_rel)
+                    tw_cand = max(1, cand_tbox[2] - cand_tbox[0])
+                    th_cand = max(1, cand_tbox[3] - cand_tbox[1])
+                    if th_cand >= 0.60 * tw_cand:
+                        thumb_det = self._clip_det(1, "item_thumb", cand_tbox, image_size, 0.0)
+                if name_det is None:
+                    if thumb_det is not None and not n_rels:
+                        ty2 = thumb_det.bbox_xyxy[3]
+                        if ty2 < cy1 + int(round(0.75 * ch)):
+                            cand_nbox = (cx1 + int(round(0.08 * cw)), ty2, cx1 + int(round(0.95 * cw)), min(cy2, ty2 + max(10, int(round(0.28 * ch)))))
+                            name_det = self._clip_det(2, "item_name", cand_nbox, image_size, 0.0)
+                    if name_det is None:
+                        if ch < 0.85 * cw:
+                            # Collapsed text-only card: entire interior holds the item name strip
+                            name_det = self._clip_det(2, "item_name", (cx1 + 2, cy1 + 2, cx2 - 2, cy2 - 2), image_size, 0.0)
+                        else:
+                            name_det = self._clip_det(2, "item_name", self._apply_rel_box(card.bbox_xyxy, name_rel), image_size, 0.0)
             resolved = ResolvedCard(
                 card=card,
-                thumb=thumb_assign.get(idx),
-                name=name_assign.get(idx),
+                thumb=thumb_det,
+                name=name_det,
             )
             if _center_y(card) < split_y:
                 outgoing_cards.append(resolved)
@@ -256,11 +451,13 @@ class SpatialResolver:
 
         outgoing_robux: Optional[ResolvedRobuxBox] = None
         incoming_robux: Optional[ResolvedRobuxBox] = None
+        claimed_val_boxes = set()
         # robux_lines are already sorted by confidence descending; keep highest-confidence per side
         for idx, line in enumerate(robux_lines):
             val_box = robux_val_assign.get(idx)
             if val_box is None:
                 continue
+            claimed_val_boxes.add(val_box.bbox_xyxy)
             resolved_robux = ResolvedRobuxBox(line=line, value=val_box)
             if _center_y(line) < split_y:
                 if outgoing_robux is None:
@@ -268,6 +465,23 @@ class SpatialResolver:
             else:
                 if incoming_robux is None:
                     incoming_robux = resolved_robux
+
+        # Recover confident orphan robux_value detections if its parent robux_line was missed
+        if self.recover_missing_rois:
+            for val in robux_values:
+                if val.bbox_xyxy in claimed_val_boxes or val.confidence < 0.45:
+                    continue
+                is_out = _center_y(val) < split_y
+                if is_out and outgoing_robux is None:
+                    lx1 = max(0, val.bbox_xyxy[0] - max(40, (val.bbox_xyxy[2] - val.bbox_xyxy[0]) * 4))
+                    syn_line = self._clip_det(3, "robux_line", (lx1, val.bbox_xyxy[1] - 4, val.bbox_xyxy[2] + 4, val.bbox_xyxy[3] + 4), image_size, val.confidence)
+                    if syn_line is not None:
+                        outgoing_robux = ResolvedRobuxBox(line=syn_line, value=val)
+                elif not is_out and incoming_robux is None:
+                    lx1 = max(0, val.bbox_xyxy[0] - max(40, (val.bbox_xyxy[2] - val.bbox_xyxy[0]) * 4))
+                    syn_line = self._clip_det(3, "robux_line", (lx1, val.bbox_xyxy[1] - 4, val.bbox_xyxy[2] + 4, val.bbox_xyxy[3] + 4), image_size, val.confidence)
+                    if syn_line is not None:
+                        incoming_robux = ResolvedRobuxBox(line=syn_line, value=val)
 
         return ResolvedTradeLayout(
             outgoing_cards=outgoing_cards,

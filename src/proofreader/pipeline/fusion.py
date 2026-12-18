@@ -29,7 +29,7 @@ class FusionConfig:
     min_acceptance_confidence: float = MIN_ACCEPTANCE_CONFIDENCE
     ood_cosine_threshold: float = OOD_COSINE_THRESHOLD
     ood_ocr_threshold: float = OOD_OCR_THRESHOLD
-    # Weights for [log(max(p_vis, eps)), c_vis, r_ocr * p_ocr]
+    # Weights for 3-feat [log(p_vis), c_vis, r_ocr*p_ocr] or 7-feat Phase C fusion
     weights: list[float] = field(default_factory=lambda: [1.0, 2.5, 4.5])
     bias: float = 0.0
 
@@ -39,7 +39,12 @@ class FusionConfig:
             return cls()
         data = json.loads(path.read_text(encoding="utf-8"))
         raw_weights = [float(w) for w in data.get("weights", [1.0, 2.5, 4.5])]
-        weights = raw_weights[:3] if len(raw_weights) >= 3 else [1.0, 2.5, 4.5]
+        if len(raw_weights) >= 7:
+            weights = raw_weights[:7]
+        elif len(raw_weights) >= 3:
+            weights = raw_weights[:3]
+        else:
+            weights = [1.0, 2.5, 4.5]
         return cls(
             fastpath_prob=float(data.get("fastpath_prob", FASTPATH_PROB_THRESHOLD)),
             fastpath_cosine=float(data.get("fastpath_cosine", FASTPATH_COSINE_THRESHOLD)),
@@ -62,7 +67,7 @@ class FusionConfig:
             "min_acceptance_confidence": self.min_acceptance_confidence,
             "ood_cosine_threshold": self.ood_cosine_threshold,
             "ood_ocr_threshold": self.ood_ocr_threshold,
-            "weights": self.weights[:3],
+            "weights": list(self.weights),
             "bias": self.bias,
         }
         path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -128,23 +133,29 @@ class MultimodalFusion:
         return cleaned, is_truncated
 
     @staticmethod
-    def _score_ocr_against_name(cleaned_ocr: str, is_truncated: bool, cand_proc: str) -> float:
+    def _score_ocr_components(cleaned_ocr: str, is_truncated: bool, cand_proc: str) -> tuple[float, float]:
         if not cleaned_ocr or not cand_proc:
-            return 0.0
+            return 0.0, 0.0
         if cleaned_ocr == cand_proc:
-            return 1.0
+            return 1.0, 1.0
         # QRatio + token_sort_ratio avoids WRatio's 85.5 partial_token_set ties across shared words
         q_sc = float(fuzz.QRatio(cleaned_ocr, cand_proc)) / 100.0
         ts_sc = float(fuzz.token_sort_ratio(cleaned_ocr, cand_proc)) / 100.0
-        base = 0.70 * q_sc + 0.30 * ts_sc
+        full_base = 0.70 * q_sc + 0.30 * ts_sc
+        prefix_score = full_base
         if is_truncated and len(cleaned_ocr) >= 4 and len(cand_proc) >= len(cleaned_ocr):
             prefix_exact = float(fuzz.ratio(cleaned_ocr, cand_proc[: len(cleaned_ocr)])) / 100.0
             window = cand_proc[: min(len(cand_proc), len(cleaned_ocr) + 2)]
             prefix_sloppy = float(fuzz.partial_ratio(cleaned_ocr, window)) / 100.0
             prefix_sim = max(prefix_exact, 0.96 * prefix_sloppy)
             if prefix_sim >= 0.80:
-                base = max(base, 0.98 * prefix_sim)
-        return base
+                prefix_score = 0.98 * prefix_sim
+        return full_base, prefix_score
+
+    @staticmethod
+    def _score_ocr_against_name(cleaned_ocr: str, is_truncated: bool, cand_proc: str) -> float:
+        full_base, prefix_score = MultimodalFusion._score_ocr_components(cleaned_ocr, is_truncated, cand_proc)
+        return max(full_base, prefix_score)
 
     def _trigram_shortlist(self, cleaned_ocr: str, pre_k: int) -> list[str]:
         if len(cleaned_ocr) < 3 or len(self.item_names) <= pre_k:
@@ -221,22 +232,32 @@ class MultimodalFusion:
                 ocr_map[cid] = max(ocr_map.get(cid, 0.0), scaled)
         return ocr_map
 
+    def score_candidate_ocr_details(
+        self, cid: int, parsed_hyps: list[tuple[str, bool, float]]
+    ) -> tuple[Optional[float], float, float]:
+        """Return (combined_ocr_score, prefix_score, beam_exact_prob) across OCR hypotheses."""
+        if not parsed_hyps:
+            return None, 0.0, 0.0
+        cand_proc = self.proc_name_by_id.get(cid, "")
+        if not cand_proc:
+            return None, 0.0, 0.0
+        best_h = 0.0
+        best_prefix = 0.0
+        best_beam = 0.0
+        for h_proc, h_trunc, h_prob in parsed_hyps:
+            scale = (0.75 + 0.25 * h_prob) if h_prob < 0.999 else 1.0
+            full_sc, pref_sc = self._score_ocr_components(h_proc, h_trunc, cand_proc)
+            best_h = max(best_h, max(full_sc, pref_sc) * scale)
+            best_prefix = max(best_prefix, pref_sc * scale)
+            if h_proc == cand_proc or (h_trunc and len(h_proc) >= 5 and cand_proc.startswith(h_proc)):
+                best_beam = max(best_beam, float(h_prob))
+        return best_h, best_prefix, best_beam
+
     def score_candidate_ocr(
         self, cid: int, parsed_hyps: list[tuple[str, bool, float]]
     ) -> Optional[float]:
-        if not parsed_hyps:
-            return None
-        cand_proc = self.proc_name_by_id.get(cid, "")
-        if not cand_proc:
-            return None
-        best_h = 0.0
-        for h_proc, h_trunc, h_prob in parsed_hyps:
-            sc = self._score_ocr_against_name(h_proc, h_trunc, cand_proc)
-            if h_prob < 0.999:
-                sc *= (0.75 + 0.25 * h_prob)
-            if sc > best_h:
-                best_h = sc
-        return best_h
+        sc, _, _ = self.score_candidate_ocr_details(cid, parsed_hyps)
+        return sc
 
     @staticmethod
     def build_feature_vector(
@@ -245,15 +266,34 @@ class MultimodalFusion:
         ocr_score: Optional[float],
         ocr_conf: float,
         num_classes: int,
+        *,
+        visual_margin: float = 0.0,
+        is_top_visual: bool = False,
+        ocr_prefix_score: Optional[float] = None,
+        ocr_beam_prob: float = 0.0,
+        thumb_is_real: bool = True,
+        num_features: int = 3,
     ) -> list[float]:
         eps = 1e-6
         p_vis = visual_prob if visual_prob is not None else (1.0 / max(1, num_classes))
-        c_vis = visual_cosine if visual_cosine is not None else 0.0
-        r_ocr = (ocr_score or 0.0) * max(0.0, min(1.0, ocr_conf))
+        log_p_vis = math.log(max(p_vis, eps))
+        c_vis = float(visual_cosine) if visual_cosine is not None else 0.0
+        conf = max(0.0, min(1.0, float(ocr_conf)))
+        r_ocr = float(ocr_score or 0.0) * conf
+        if num_features < 7:
+            return [log_p_vis, c_vis, r_ocr]
+        r_pref = float(ocr_prefix_score if ocr_prefix_score is not None else (ocr_score or 0.0)) * conf
+        vis_bonus = float(visual_margin) if is_top_visual else 0.0
+        beam_feat = float(ocr_beam_prob) * conf
+        synth_discount = (-log_p_vis) if (visual_prob is not None and not thumb_is_real) else 0.0
         return [
-            math.log(max(p_vis, eps)),
-            float(c_vis),
-            float(r_ocr),
+            log_p_vis,
+            c_vis,
+            vis_bonus,
+            r_ocr,
+            r_pref,
+            beam_feat,
+            synth_discount,
         ]
 
     def fuse_item(
@@ -269,11 +309,13 @@ class MultimodalFusion:
         ocr_triggered: bool,
         top_k: int = 3,
         ocr_hypotheses: Optional[list[tuple[str, float]]] = None,
+        thumb_confidence: float = 1.0,
     ) -> ItemPrediction:
         has_thumb = thumb_bbox is not None and visual is not None and len(visual.top_k_ids) > 0
+        thumb_is_real = has_thumb and (thumb_confidence > 0.0)
         has_name = name_bbox is not None and bool(ocr_raw_text and ocr_raw_text.strip())
 
-        if not ocr_triggered and self.passes_fastpath(visual):
+        if not ocr_triggered and thumb_is_real and self.passes_fastpath(visual):
             assert visual is not None
             cands = [
                 ItemCandidate(
@@ -339,8 +381,11 @@ class MultimodalFusion:
             (*self._parse_ocr_query(qt), qp)
             for qt, qp in query_hyps
         ] if has_name else []
-        w = np.asarray(self.config.weights[:3], dtype=np.float64)
+        n_feats = 7 if len(self.config.weights) >= 7 else 3
+        w = np.asarray(self.config.weights[:n_feats], dtype=np.float64)
         b = float(self.config.bias)
+        top_vis_id = visual.top_k_ids[0] if (has_thumb and visual is not None and visual.top_k_ids) else None
+        vis_margin = float(visual.visual_margin) if (has_thumb and visual is not None) else 0.0
 
         cand_entries: list[tuple[float, int, Optional[float], Optional[float], Optional[float]]] = []
         max_cos = -1.0
@@ -357,9 +402,15 @@ class MultimodalFusion:
                     v_prob = float(visual.full_probs[bank_idx])
                     v_cos = float(visual.full_cosines[bank_idx])
 
-            o_score = ocr_map.get(cid)
-            if o_score is None and parsed_hyps:
-                o_score = self.score_candidate_ocr(cid, parsed_hyps)
+            if parsed_hyps:
+                o_score, o_pref, o_beam = self.score_candidate_ocr_details(cid, parsed_hyps)
+                map_sc = ocr_map.get(cid)
+                if map_sc is not None and (o_score is None or map_sc > o_score):
+                    o_score = map_sc
+            else:
+                o_score = ocr_map.get(cid)
+                o_pref = o_score or 0.0
+                o_beam = 0.0
 
             if v_cos is not None:
                 max_cos = max(max_cos, v_cos)
@@ -373,6 +424,12 @@ class MultimodalFusion:
                     ocr_score=o_score,
                     ocr_conf=p_ocr,
                     num_classes=self.num_classes,
+                    visual_margin=vis_margin,
+                    is_top_visual=(cid == top_vis_id),
+                    ocr_prefix_score=o_pref,
+                    ocr_beam_prob=o_beam,
+                    thumb_is_real=thumb_is_real,
+                    num_features=n_feats,
                 ),
                 dtype=np.float64,
             )
@@ -380,8 +437,9 @@ class MultimodalFusion:
             cand_entries.append((logit, cid, v_prob, v_cos, o_score))
 
         # Normalize strictly over candidates; scale down confidence cleanly when out-of-distribution
+        eff_cos = max_cos if thumb_is_real else (max_cos * 0.75)
         include_ood = (
-            (not has_thumb or max_cos < self.config.ood_cosine_threshold)
+            (not has_thumb or eff_cos < self.config.ood_cosine_threshold)
             and (not has_name or max_ocr < self.config.ood_ocr_threshold)
         )
 

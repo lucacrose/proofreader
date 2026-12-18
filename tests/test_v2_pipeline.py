@@ -878,6 +878,81 @@ class TestSubcenterEmbedderAndBatchEngine(unittest.TestCase):
             logits = sess.run(None, {"x": x})[0]
             self.assertEqual(logits.shape, (2, 64, 97))
 
+    def test_c3_spatial_resolver_grid_prior_intra_panel_and_split_guard(self):
+        from proofreader.pipeline.resolver import SpatialResolver
+
+        res = SpatialResolver(recover_missing_rois=True)
+        dets = [
+            Detection(5, "outgoing_header", 0.96, (100, 100, 300, 140), (0.1, 0.1, 0.3, 0.14)),
+            # Tall card 1 with both thumb and name
+            Detection(0, "item_card", 0.95, (100, 150, 250, 360), (0.1, 0.15, 0.25, 0.36)),
+            Detection(1, "item_thumb", 0.95, (105, 152, 245, 290), (0.105, 0.152, 0.245, 0.29)),
+            Detection(2, "item_name", 0.92, (110, 295, 240, 340), (0.11, 0.295, 0.24, 0.34)),
+            # Tall card 2 missing thumb ROI (e.g., partial occlusion) + soft in-panel conf 0.15
+            Detection(0, "item_card", 0.15, (260, 150, 410, 360), (0.26, 0.15, 0.41, 0.36)),
+            # Collapsed text-only card (height < 0.85 * width): must recover name ONLY, not fake thumb!
+            Detection(0, "item_card", 0.91, (420, 150, 570, 200), (0.42, 0.15, 0.57, 0.20)),
+            # Distant outside-panel noise at conf 0.15 -> must be rejected by _admit_intra_panel
+            Detection(0, "item_card", 0.15, (1200, 900, 1350, 1100), (0.8, 0.75, 0.9, 0.92)),
+            # Trailing single-side robux_line far below cards -> must stay on outgoing side
+            Detection(3, "robux_line", 0.96, (100, 560, 600, 610), (0.1, 0.56, 0.6, 0.61)),
+            Detection(4, "robux_value", 0.16, (530, 570, 595, 600), (0.53, 0.57, 0.595, 0.6)),
+        ]
+        admitted = res._admit_intra_panel(dets, anchor_conf=0.25)
+        self.assertEqual(sum(1 for d in admitted if d.label == "item_card"), 3)
+        self.assertEqual(sum(1 for d in admitted if d.label == "robux_value"), 1)
+
+        layout = res.resolve(admitted, image_size=(1500, 1200))
+        self.assertEqual(layout.split_method, "header_outgoing")
+        self.assertEqual(len(layout.outgoing_cards), 3)
+        self.assertEqual(len(layout.incoming_cards), 0)
+        self.assertIsNotNone(layout.outgoing_robux)
+        self.assertIsNone(layout.incoming_robux)
+        # Card 2 recovered synthetic thumb via sibling prior
+        self.assertIsNotNone(layout.outgoing_cards[1].thumb)
+        self.assertEqual(layout.outgoing_cards[1].thumb.confidence, 0.0)
+        # Collapsed text-only card 3 did NOT get synthetic thumb, and recovered full-card name box
+        self.assertIsNone(layout.outgoing_cards[2].thumb)
+        self.assertIsNotNone(layout.outgoing_cards[2].name)
+
+    def test_7_feature_multimodal_fusion_and_synthetic_thumb_guard(self):
+        db = [
+            {"id": 101, "name": "Domino Crown"},
+            {"id": 102, "name": "Valkyrie Helm"},
+        ]
+        cfg = FusionConfig(weights=[1.0, 2.5, 1.2, 4.5, 1.5, 1.5, 0.9], bias=0.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_p = Path(tmp) / "fusion_config.json"
+            cfg.to_json(cfg_p)
+            loaded = FusionConfig.from_json(cfg_p)
+            self.assertEqual(len(loaded.weights), 7)
+
+        fusion = MultimodalFusion(item_db=db, id_to_index={101: 0, 102: 1}, config=cfg)
+        # Synthetic thumb (thumb_confidence=0.0) must NEVER take visual_fastpath and must not crush strong OCR
+        vis = VisualMatchResult(
+            top_k_ids=[102, 101],
+            top_k_probs=[0.99, 0.0005],
+            top_k_cosines=[0.88, 0.15],
+            visual_margin=0.9895,
+            full_probs=np.array([0.0005, 0.99], dtype=np.float32),
+            full_cosines=np.array([0.15, 0.88], dtype=np.float32),
+        )
+        pred = fusion.fuse_item(
+            det_confidence=0.90,
+            card_bbox=(0, 0, 100, 140),
+            thumb_bbox=(5, 5, 95, 95),
+            name_bbox=(5, 98, 95, 130),
+            visual=vis,
+            ocr_raw_text="Domino...",
+            ocr_confidence=0.96,
+            ocr_triggered=False,
+            top_k=2,
+            ocr_hypotheses=[("Domino...", 0.92)],
+            thumb_confidence=0.0,
+        )
+        self.assertNotEqual(pred.decision_source, "visual_fastpath")
+        self.assertEqual(pred.id, 101)
+
 
 if __name__ == "__main__":
     unittest.main()

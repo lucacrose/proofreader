@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 
 from .assets import AssetManager
-from .config import CANDIDATE_POOL_K, DEFAULT_CONF_THRESHOLD, DEFAULT_TOP_K
+from .config import CANDIDATE_POOL_K, DEFAULT_CONF_THRESHOLD, DEFAULT_TOP_K, INTRA_PANEL_CONF_THRESHOLD
 from .pipeline.detector import ONNXDetector
 from .pipeline.embedder import VisualEmbedder
 from .pipeline.fusion import FusionConfig, MultimodalFusion, VisualMatchResult
@@ -134,7 +134,7 @@ class TradeEngine:
         self.item_db: list[dict] = json.loads(
             self.assets.item_database_path.read_text(encoding="utf-8")
         )
-        self.resolver = SpatialResolver()
+        self.resolver = SpatialResolver(recover_missing_rois=True)
         self.embedder = VisualEmbedder(
             self.assets.embedder_path,
             self.assets.prototypes_path,
@@ -325,6 +325,7 @@ class TradeEngine:
         detect_ms: float,
         top_k: int,
         t_start: float,
+        conf_threshold: float = DEFAULT_CONF_THRESHOLD,
     ) -> list[TradePrediction]:
         n = len(images_np)
 
@@ -332,9 +333,12 @@ class TradeEngine:
         t0 = time.perf_counter()
         layouts: list[ResolvedTradeLayout] = []
         cards_by_img: list[list[tuple[str, int, ResolvedCard]]] = []
+        filtered_detections: list[list[Detection]] = []
         for img_np, dets in zip(images_np, batch_detections):
             img_h, img_w = img_np.shape[:2]
-            layout = self.resolver.resolve(dets, image_size=(img_w, img_h))
+            admitted_dets = self.resolver._admit_intra_panel(dets, anchor_conf=conf_threshold)
+            filtered_detections.append(admitted_dets)
+            layout = self.resolver.resolve(admitted_dets, image_size=(img_w, img_h))
             layouts.append(layout)
             cards: list[tuple[str, int, ResolvedCard]] = []
             for side_name, card_list in (
@@ -354,7 +358,8 @@ class TradeEngine:
             for side_name, idx, rc in cards:
                 if rc.thumb is not None:
                     crop = self._safe_crop(img_np, rc.thumb.bbox_xyxy, pad=0)
-                    if crop is not None:
+                    # Skip synthetic blank-rectangle ROIs so occluded thumbnails don't pollute visual matching
+                    if crop is not None and (rc.thumb.confidence > 0.0 or float(np.std(crop)) >= 14.0):
                         all_thumb_crops.append(crop)
                         all_thumb_keys.append((img_idx, side_name, idx))
 
@@ -378,7 +383,7 @@ class TradeEngine:
             for side_name, idx, rc in cards:
                 key = (side_name, idx)
                 vis = vis_map.get(key)
-                if self.fusion.passes_fastpath(vis):
+                if rc.thumb is not None and rc.thumb.confidence > 0.0 and self.fusion.passes_fastpath(vis):
                     continue
                 ocr_triggered_by_img[img_idx].add(key)
                 if rc.name is not None:
@@ -436,6 +441,7 @@ class TradeEngine:
                     ocr_triggered=(key in triggered_keys),
                     top_k=top_k,
                     ocr_hypotheses=ocr_res.hypotheses if ocr_res else None,
+                    thumb_confidence=rc.thumb.confidence if rc.thumb else 0.0,
                 )
                 side_items[side_name].append(pred_item)
 
@@ -460,7 +466,7 @@ class TradeEngine:
                 TradePrediction(
                     outgoing=outgoing_side,
                     incoming=incoming_side,
-                    detections=batch_detections[img_idx],
+                    detections=filtered_detections[img_idx],
                     split_y=layouts[img_idx].split_y,
                     split_method=layouts[img_idx].split_method,
                     image_size=(img_w, img_h),
@@ -492,8 +498,9 @@ class TradeEngine:
         image_np = load_image(image)
         preprocess_ms = (time.perf_counter() - t0) * 1000.0
 
+        detect_conf = min(conf_threshold, INTRA_PANEL_CONF_THRESHOLD)
         t0 = time.perf_counter()
-        detections = self.detector.detect(image_np, conf_threshold=conf_threshold)
+        detections = self.detector.detect(image_np, conf_threshold=detect_conf)
         detect_ms = (time.perf_counter() - t0) * 1000.0
 
         return self._run_stages_after_detection(
@@ -503,6 +510,7 @@ class TradeEngine:
             detect_ms=detect_ms,
             top_k=k,
             t_start=t_start,
+            conf_threshold=conf_threshold,
         )[0]
 
     def analyze_batch(
@@ -521,8 +529,9 @@ class TradeEngine:
         loaded = [load_image(img) for img in images]
         preprocess_ms = ((time.perf_counter() - t0) * 1000.0) / n
 
+        detect_conf = min(conf_threshold, INTRA_PANEL_CONF_THRESHOLD)
         t0 = time.perf_counter()
-        batch_dets = self.detector.detect_batch(loaded, conf_threshold=conf_threshold)
+        batch_dets = self.detector.detect_batch(loaded, conf_threshold=detect_conf)
         detect_ms = ((time.perf_counter() - t0) * 1000.0) / n
 
         return self._run_stages_after_detection(
@@ -532,6 +541,7 @@ class TradeEngine:
             detect_ms=detect_ms,
             top_k=k,
             t_start=t_start,
+            conf_threshold=conf_threshold,
         )
 
     def process_image(

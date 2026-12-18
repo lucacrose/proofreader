@@ -21,6 +21,7 @@ CLASS_NAMES: dict[int, str] = {
 
 # Inference defaults & fast-path thresholds
 DEFAULT_CONF_THRESHOLD = 0.25
+INTRA_PANEL_CONF_THRESHOLD = 0.12
 DEFAULT_NMS_IOU_THRESHOLD = 0.45
 DEFAULT_TOP_K = 3
 CANDIDATE_POOL_K = 10

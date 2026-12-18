@@ -188,12 +188,16 @@ def fold_uint8_nhwc_file(
     return dst_path
 
 
-def convert_to_fp16(fp32_path: Path, fp16_path: Path) -> Path:
+def convert_to_fp16(
+    fp32_path: Path,
+    fp16_path: Path,
+    op_block_list: Optional[list[str]] = None,
+) -> Path:
     model = onnx.load(str(fp32_path))
     fp16_model = float16.convert_float_to_float16(
         model,
         keep_io_types=True,
-        op_block_list=_FP16_BLOCK_OPS,
+        op_block_list=op_block_list if op_block_list is not None else _FP16_BLOCK_OPS,
     )
     _dedupe_node_names(fp16_model)
     onnx.save(fp16_model, str(fp16_path))
@@ -215,14 +219,14 @@ def export_detector_onnx(yolo_pt: Path, out_fp32: Path) -> Path:
         )
     )
     shutil.copy2(exported, out_fp32)
-    if exported.resolve() != out_fp32.resolve() and exported.parent == yolo_pt.parent:
+    if exported.resolve() != out_fp32.resolve():
         exported.unlink(missing_ok=True)
-    _slim_onnx(out_fp32)
     det_model = onnx.load(str(out_fp32))
     freeze_detector_spatial_dims(
         det_model, height=DETECTOR_INPUT_SIZE[1], width=DETECTOR_INPUT_SIZE[0]
     )
     onnx.save(det_model, str(out_fp32))
+    _slim_onnx(out_fp32)
     return out_fp32
 
 
@@ -232,12 +236,14 @@ def export_embedder_onnx(ckpt_path: Path, out_fp32: Path) -> Path:
     backbone_name = str(ckpt["backbone_name"])
     embedding_dim = int(ckpt["embedding_dim"])
     input_size = int(ckpt["input_size"])
+    use_gem = bool(ckpt.get("use_gem", False))
 
     model = MetricEmbedder(
         backbone_name=backbone_name,
         embedding_dim=embedding_dim,
         input_size=input_size,
         pretrained=False,
+        use_gem=use_gem,
     )
     model.load_state_dict(ckpt["model_state"])
     model.eval()
@@ -319,7 +325,7 @@ def quantize_detector_int8(
         model_input=str(fp32_path),
         model_output=str(int8_path),
         calibration_data_reader=reader,
-        quant_format=QuantFormat.QDQ,
+        quant_format=QuantFormat.QOperator,
         activation_type=QuantType.QUInt8,
         weight_type=QuantType.QInt8,
         calibrate_method=CalibrationMethod.MinMax,
@@ -358,7 +364,7 @@ def quantize_embedder_int8(
         model_input=str(fp32_path),
         model_output=str(int8_path),
         calibration_data_reader=reader,
-        quant_format=QuantFormat.QDQ,
+        quant_format=QuantFormat.QOperator,
         activation_type=QuantType.QUInt8,
         weight_type=QuantType.QInt8,
         calibrate_method=CalibrationMethod.MinMax,
@@ -479,7 +485,11 @@ def build_release_bundle(
         dynamic_hw=True,
     )
 
-    det_fp16 = convert_to_fp16(det_fp32_u8, output_dir / "detector_fp16.onnx")
+    det_fp16 = convert_to_fp16(
+        det_fp32_u8,
+        output_dir / "detector_fp16.onnx",
+        op_block_list=["TopK", "Range", "NonMaxSuppression"],
+    )
     emb_fp16 = convert_to_fp16(emb_fp32_u8, output_dir / "embedder_fp16.onnx")
     ocr_fp16 = convert_to_fp16(ocr_fp32_u8, output_dir / "ocr_rec_fp16.onnx")
 
@@ -491,12 +501,30 @@ def build_release_bundle(
     rng.shuffle(calib_imgs)
     calib_imgs = calib_imgs[:200]
 
+    eval_stems: set[str] = set()
+    dataset_root = calib_crops_dir.parent
+    for split_name in ("eval_cal", "eval_test"):
+        ann_file = dataset_root / split_name / "annotations_val.jsonl"
+        if ann_file.exists():
+            with open(ann_file, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    if not line.strip():
+                        continue
+                    row = json.loads(line)
+                    img_ref = row.get("image")
+                    if img_ref:
+                        eval_stems.add(Path(img_ref).stem)
+
     class_dirs = [d for d in sorted(calib_crops_dir.iterdir()) if d.is_dir()]
     rng.shuffle(class_dirs)
     calib_crops: list[Path] = []
     for cls_sub in class_dirs:
         crop_files = sorted(
-            p for p in cls_sub.iterdir() if p.is_file() and p.suffix.lower() in image_exts
+            p
+            for p in cls_sub.iterdir()
+            if p.is_file()
+            and p.suffix.lower() in image_exts
+            and p.stem.rsplit("_", 1)[0] not in eval_stems
         )
         if crop_files:
             calib_crops.append(rng.choice(crop_files))

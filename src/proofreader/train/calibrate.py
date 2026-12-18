@@ -126,11 +126,13 @@ def tune_fastpath_thresholds(
 def fit_fusion_weights(
     pool_features: list[np.ndarray],
     pool_gt_pos: list[int],
-    l2_reg: float = 1e-4,
+    l2_reg: float = 5e-4,
 ) -> tuple[list[float], float, dict[str, float]]:
     """Fit multimodal candidate-pool logistic weights minimizing NLL via L-BFGS-B."""
     if not pool_features:
         return [1.0, 2.5, 4.5], 0.0, {"num_items": 0}
+
+    n_feats = int(pool_features[0].shape[1])
 
     def _pool_nll(w: np.ndarray) -> float:
         total_nll = 0.0
@@ -142,26 +144,30 @@ def fit_fusion_weights(
         return total_nll / len(pool_features)
 
     def loss_fn(params: np.ndarray) -> float:
-        w = params[:3]
+        w = params[:n_feats]
         return _pool_nll(w) + l2_reg * float(np.sum(w * w))
 
-    x0 = np.array([1.0, 2.5, 4.5], dtype=np.float64)
-    bounds = [(0.0, 10.0), (0.0, 20.0), (0.0, 20.0)]
+    if n_feats >= 7:
+        x0 = np.array([1.0, 2.5, 1.5, 4.5, 1.5, 1.5, 0.8], dtype=np.float64)
+        bounds = [(0.0, 10.0), (0.0, 20.0), (0.0, 10.0), (0.0, 20.0), (0.0, 20.0), (0.0, 15.0), (0.0, 10.0)]
+    else:
+        x0 = np.array([1.0, 2.5, 4.5], dtype=np.float64)
+        bounds = [(0.0, 10.0), (0.0, 20.0), (0.0, 20.0)]
     res = minimize(loss_fn, x0=x0, method="L-BFGS-B", bounds=bounds)
-    w_star = [float(v) for v in res.x[:3]]
+    w_star = [float(v) for v in res.x[:n_feats]]
 
     hits_before = 0
     hits_after = 0
     for feats, gt_pos in zip(pool_features, pool_gt_pos):
         if int(np.argmax(feats @ x0)) == gt_pos:
             hits_before += 1
-        if int(np.argmax(feats @ res.x[:3])) == gt_pos:
+        if int(np.argmax(feats @ res.x[:n_feats])) == gt_pos:
             hits_after += 1
 
     return w_star, 0.0, {
         "num_items": len(pool_features),
         "nll_before": _pool_nll(x0),
-        "nll_after": _pool_nll(res.x[:3]),
+        "nll_after": _pool_nll(res.x[:n_feats]),
         "pool_top1_before": hits_before / len(pool_features),
         "pool_top1_after": hits_after / len(pool_features),
     }
@@ -178,9 +184,11 @@ def calibrate_pipeline(
     output_fusion_json: Path,
     device: str = "cuda",
 ) -> dict[str, Any]:
+    from proofreader.config import INTRA_PANEL_CONF_THRESHOLD
+
     backend = RuntimeBackend(device=device, precision="fp32")
     detector = ONNXDetector(detector_onnx, backend)
-    resolver = SpatialResolver()
+    resolver = SpatialResolver(recover_missing_rois=True)
     embedder = VisualEmbedder(embedder_onnx, prototypes_path, backend)
     item_db = json.loads(item_db_path.read_text(encoding="utf-8"))
     ocr = ONNXTextRecognizer(
@@ -211,8 +219,9 @@ def calibrate_pipeline(
             continue
         ih, iw = img.shape[:2]
 
-        dets = detector.detect(img, conf_threshold=0.25)
-        layout = resolver.resolve(dets, image_size=(iw, ih))
+        dets = detector.detect(img, conf_threshold=INTRA_PANEL_CONF_THRESHOLD)
+        admitted = resolver._admit_intra_panel(dets, anchor_conf=0.25)
+        layout = resolver.resolve(admitted, image_size=(iw, ih))
 
         for side_cards, gt_key in ((layout.outgoing_cards, "outgoing"), (layout.incoming_cards, "incoming")):
             gt_items = rec.get(gt_key, {}).get("items", [])
@@ -242,11 +251,14 @@ def calibrate_pipeline(
                     continue
 
                 thumb_crop = None
+                thumb_is_real = rc.thumb is not None and rc.thumb.confidence > 0.0
                 if rc.thumb is not None:
                     x1, y1, x2, y2 = rc.thumb.bbox_xyxy
                     x1, y1, x2, y2 = max(0, x1), max(0, y1), min(iw, x2), min(ih, y2)
                     if x2 > x1 and y2 > y1:
-                        thumb_crop = img[y1:y2, x1:x2]
+                        cand_t = img[y1:y2, x1:x2]
+                        if thumb_is_real or float(np.std(cand_t)) >= 14.0:
+                            thumb_crop = cand_t
 
                 name_crop = None
                 if rc.name is not None:
@@ -259,8 +271,9 @@ def calibrate_pipeline(
                 if thumb_crop is not None:
                     vis_res = embedder.match_crops([thumb_crop], top_k=CANDIDATE_POOL_K, return_full=True)[0]
                     assert vis_res.full_cosines is not None
-                    cos_rows.append(vis_res.full_cosines)
-                    target_rows.append(bank_idx)
+                    if thumb_is_real:
+                        cos_rows.append(vis_res.full_cosines)
+                        target_rows.append(bank_idx)
 
                 ocr_res = None
                 if name_crop is not None:
@@ -273,6 +286,7 @@ def calibrate_pipeline(
                         "vis": vis_res,
                         "ocr": ocr_res,
                         "has_thumb": thumb_crop is not None,
+                        "thumb_is_real": thumb_is_real,
                         "has_name": name_crop is not None,
                     }
                 )
@@ -303,6 +317,7 @@ def calibrate_pipeline(
         ocr_res = item["ocr"]
         gt_id = item["gt_id"]
         has_thumb = item["has_thumb"]
+        thumb_is_real = bool(item.get("thumb_is_real", True))
         has_name = bool(item["has_name"] and ocr_res and ocr_res.text.strip())
 
         vis_map: dict[int, tuple[float, float]] = {}
@@ -330,6 +345,9 @@ def calibrate_pipeline(
         if gt_id not in pool_ids or len(pool_ids) < 2:
             continue
 
+        top_vis_id = int(embedder.item_ids[int(np.argmax(full_probs))]) if (has_thumb and full_probs is not None) else None
+        vis_margin = float(vis_res.visual_margin) if (has_thumb and vis_res is not None) else 0.0
+
         feats_rows = []
         for cid in pool_ids:
             v_prob = None
@@ -342,9 +360,15 @@ def calibrate_pipeline(
                     v_prob = float(full_probs[b_idx])
                     v_cos = float(full_cos[b_idx])
 
-            o_score = ocr_map.get(cid)
-            if o_score is None and parsed_hyps:
-                o_score = fusion.score_candidate_ocr(cid, parsed_hyps)
+            if parsed_hyps:
+                o_score, o_pref, o_beam = fusion.score_candidate_ocr_details(cid, parsed_hyps)
+                map_sc = ocr_map.get(cid)
+                if map_sc is not None and (o_score is None or map_sc > o_score):
+                    o_score = map_sc
+            else:
+                o_score = ocr_map.get(cid)
+                o_pref = o_score or 0.0
+                o_beam = 0.0
 
             feats_rows.append(
                 MultimodalFusion.build_feature_vector(
@@ -353,6 +377,12 @@ def calibrate_pipeline(
                     ocr_score=o_score,
                     ocr_conf=ocr_conf,
                     num_classes=len(embedder.item_ids),
+                    visual_margin=vis_margin,
+                    is_top_visual=(cid == top_vis_id),
+                    ocr_prefix_score=o_pref,
+                    ocr_beam_prob=o_beam,
+                    thumb_is_real=thumb_is_real,
+                    num_features=7,
                 )
             )
         pool_features.append(np.asarray(feats_rows, dtype=np.float64))

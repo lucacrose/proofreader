@@ -87,8 +87,16 @@ class _CatalogTrie:
             node = nxt
         self.terminal[node] = True
 
-    def next_transitions(self, node: int, dot_count: int) -> list[tuple[int, int, int]]:
+    def next_transitions(self, node: int, dot_count: int) -> tuple[tuple[int, int, int], ...]:
         """Yield (tid, next_node, next_dot_count) transitions valid from (node, dot_count)."""
+        cache = getattr(self, "_trans_cache", None)
+        if cache is None:
+            cache = {}
+            self._trans_cache = cache
+        key = (node, dot_count)
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
         out: list[tuple[int, int, int]] = []
         if dot_count == 0:
             for ch, nxt_node in self.children[node].items():
@@ -97,7 +105,9 @@ class _CatalogTrie:
         if self.depths[node] >= 4 and dot_count < 3 and self.dot_tids:
             for tid in self.dot_tids:
                 out.append((tid, node, dot_count + 1))
-        return out
+        res = tuple(out)
+        cache[key] = res
+        return res
 
 
 def _load_vocab(vocab_path: Path, vocab_dim: Optional[int] = None) -> list[str]:
@@ -487,160 +497,199 @@ class ONNXTextRecognizer:
         if t_len == 0:
             return []
         log_probs = np.log(np.maximum(raw_probs, 1e-12))
+        probs_rows: list[list[float]] = raw_probs.tolist()
+        lp_rows: list[list[float]] = log_probs.tolist()
+        frame_best_nb: list[float] = (
+            raw_probs[:, 1:vocab_dim].max(axis=1).tolist()
+            if vocab_dim > 1
+            else [0.0] * t_len
+        )
         neg_inf = -1e25
+        vocab = self.vocab
+        vocab_len = len(vocab)
+
+        def _upd_beam(
+            target: dict,
+            k: object,
+            dp_b: float,
+            dp_nb: float,
+            confs: list[float],
+        ) -> None:
+            cur = target.get(k)
+            if cur is None:
+                p_tot = dp_nb if dp_b < -1e18 else dp_b
+                target[k] = (dp_b, dp_nb, p_tot, confs)
+                return
+            cb, cnb, ctot, cconfs = cur
+            if dp_b > -1e18:
+                nb = dp_b if cb < -1e18 else _logaddexp(cb, dp_b)
+                ntot = nb if cnb < -1e18 else _logaddexp(nb, cnb)
+                target[k] = (nb, cnb, ntot, confs if dp_b > ctot else cconfs)
+            else:
+                nnb = dp_nb if cnb < -1e18 else _logaddexp(cnb, dp_nb)
+                ntot = nnb if cb < -1e18 else _logaddexp(cb, nnb)
+                target[k] = (cb, nnb, ntot, confs if dp_nb > ctot else cconfs)
 
         if trie is None:
-            # Key: text -> (p_b, p_nb, confs)
-            beams_u: dict[str, tuple[float, float, list[float]]] = {"": (0.0, neg_inf, [])}
+            # Key: text -> (p_b, p_nb, p_tot, confs)
+            beams_u: dict[str, tuple[float, float, float, list[float]]] = {
+                "": (0.0, neg_inf, 0.0, [])
+            }
             for t in range(t_len):
-                row_p = raw_probs[t]
-                row_lp = log_probs[t]
-                log_blank = float(row_lp[0])
+                row_p = probs_rows[t]
+                row_lp = lp_rows[t]
+                log_blank = row_lp[0]
+                best_nb_prob = frame_best_nb[t]
+                if best_nb_prob < 1e-3:
+                    beams_u = {
+                        k: (pt + log_blank, neg_inf, pt + log_blank, confs)
+                        for k, (_, _, pt, confs) in beams_u.items()
+                    }
+                    continue
+                row_p_slice = raw_probs[t, 1:vocab_dim]
                 cand_tids = [
                     int(idx)
-                    for idx in np.argsort(-row_p[1:vocab_dim])[:8] + 1
+                    for idx in np.argsort(-row_p_slice)[:8] + 1
                     if row_p[int(idx)] >= 1e-4
                 ]
-                next_u: dict[str, tuple[float, float, list[float]]] = {}
+                next_u: dict[str, tuple[float, float, float, list[float]]] = {}
 
-                def _upd_u(k: str, dp_b: float, dp_nb: float, confs: list[float]) -> None:
-                    cur = next_u.get(k)
-                    if cur is None:
-                        next_u[k] = (dp_b, dp_nb, confs)
-                        return
-                    cb, cnb, cconfs = cur
-                    next_u[k] = (
-                        _logaddexp(cb, dp_b),
-                        _logaddexp(cnb, dp_nb),
-                        confs if _logaddexp(dp_b, dp_nb) > _logaddexp(cb, cnb) else cconfs,
-                    )
-
-                for text, (p_b, p_nb, confs) in beams_u.items():
-                    p_tot = _logaddexp(p_b, p_nb)
-                    _upd_u(text, p_tot + log_blank, neg_inf, confs)
+                for text, (p_b, p_nb, p_tot, confs) in beams_u.items():
+                    _upd_beam(next_u, text, p_tot + log_blank, neg_inf, confs)
                     last_ch = text[-1] if text else ""
                     for tid in cand_tids:
-                        if tid >= len(self.vocab):
+                        if tid >= vocab_len:
                             continue
-                        ch = self.vocab[tid]
-                        tok_lp = float(row_lp[tid])
-                        tok_p = float(row_p[tid])
+                        ch = vocab[tid]
+                        tok_lp = row_lp[tid]
+                        tok_p = row_p[tid]
                         if text and ch == last_ch:
                             new_confs = list(confs)
                             if new_confs and tok_p > new_confs[-1]:
                                 new_confs[-1] = tok_p
-                            _upd_u(text, neg_inf, p_nb + tok_lp, new_confs)
+                            _upd_beam(next_u, text, neg_inf, p_nb + tok_lp, new_confs)
                             if p_b > -1e15:
-                                _upd_u(text + ch, neg_inf, p_b + tok_lp, confs + [tok_p])
+                                _upd_beam(next_u, text + ch, neg_inf, p_b + tok_lp, confs + [tok_p])
                         else:
-                            _upd_u(text + ch, neg_inf, p_tot + tok_lp, confs + [tok_p])
+                            _upd_beam(next_u, text + ch, neg_inf, p_tot + tok_lp, confs + [tok_p])
 
-                beams_u = dict(
-                    sorted(
-                        next_u.items(),
-                        key=lambda kv: _logaddexp(kv[1][0], kv[1][1]),
-                        reverse=True,
-                    )[:beam_width]
-                )
+                ranked_u = [(v[2], k, v) for k, v in next_u.items()]
+                ranked_u.sort(reverse=True)
+                beams_u = {k: v for _, k, v in ranked_u[:beam_width]}
 
             out_u: list[tuple[float, str, list[float]]] = []
             seen_u: set[str] = set()
-            for text, (p_b, p_nb, confs) in beams_u.items():
+            for text, (_, _, p_tot, confs) in beams_u.items():
                 cleaned = text.strip()
                 if not cleaned or cleaned in seen_u:
                     continue
                 seen_u.add(cleaned)
-                out_u.append((_logaddexp(p_b, p_nb), cleaned, confs))
+                out_u.append((p_tot, cleaned, confs))
             out_u.sort(key=lambda x: x[0], reverse=True)
             return out_u
 
-        # Catalog Trie constrained beam search: key (text, node, dot_count)
-        beams_t: dict[tuple[str, int, int], tuple[float, float, list[float]]] = {
-            ("", 0, 0): (0.0, neg_inf, [])
+        # Catalog Trie constrained beam search: key (text, node, dot_count) -> (p_b, p_nb, p_tot, confs)
+        if not any(nb >= 5e-3 for nb in frame_best_nb):
+            return []
+
+        beams_t: dict[tuple[str, int, int], tuple[float, float, float, list[float]]] = {
+            ("", 0, 0): (0.0, neg_inf, 0.0, [])
         }
         space_tids = [tid for tid in trie.char_to_tids.get(" ", ()) if tid < vocab_dim]
+        max_branch = beam_width
+        next_transitions = trie.next_transitions
+        pending_blank = 0.0
         for t in range(t_len):
-            row_p = raw_probs[t]
-            row_lp = log_probs[t]
-            log_blank = float(row_lp[0])
-            # Skip non-blank transitions completely on near-100% blank frames
-            best_nb_prob = float(np.max(row_p[1:vocab_dim])) if vocab_dim > 1 else 0.0
-            next_t: dict[tuple[str, int, int], tuple[float, float, list[float]]] = {}
+            best_nb_prob = frame_best_nb[t]
+            row_lp = lp_rows[t]
+            log_blank = row_lp[0]
+            if best_nb_prob < 5e-3:
+                pending_blank += log_blank
+                continue
 
-            def _upd_t(k: tuple[str, int, int], dp_b: float, dp_nb: float, confs: list[float]) -> None:
-                cur = next_t.get(k)
+            if pending_blank != 0.0:
+                beams_t = {
+                    k: (pt + pending_blank, neg_inf, pt + pending_blank, confs)
+                    for k, (_, _, pt, confs) in beams_t.items()
+                }
+                pending_blank = 0.0
+
+            row_p = probs_rows[t]
+            cand_thresh = max(5e-3, 0.02 * best_nb_prob)
+            next_t: dict[tuple[str, int, int], tuple[float, float, float, list[float]]] = {}
+
+            for b_key, (p_b, p_nb, p_tot, confs) in beams_t.items():
+                text, node, dots = b_key
+                dp_b = p_tot + log_blank
+                cur = next_t.get(b_key)
                 if cur is None:
-                    next_t[k] = (dp_b, dp_nb, confs)
-                    return
-                cb, cnb, cconfs = cur
-                next_t[k] = (
-                    _logaddexp(cb, dp_b),
-                    _logaddexp(cnb, dp_nb),
-                    confs if _logaddexp(dp_b, dp_nb) > _logaddexp(cb, cnb) else cconfs,
-                )
-
-            for (text, node, dots), (p_b, p_nb, confs) in beams_t.items():
-                p_tot = _logaddexp(p_b, p_nb)
-                _upd_t((text, node, dots), p_tot + log_blank, neg_inf, confs)
-                if best_nb_prob < 5e-4:
-                    continue
+                    next_t[b_key] = (dp_b, neg_inf, dp_b, confs)
+                else:
+                    cb, cnb, ctot, cconfs = cur
+                    nb = dp_b if cb < -1e18 else _logaddexp(cb, dp_b)
+                    ntot = nb if cnb < -1e18 else _logaddexp(nb, cnb)
+                    next_t[b_key] = (nb, cnb, ntot, confs if dp_b > ctot else cconfs)
 
                 if text == "" and node == 0:
                     for stid in space_tids:
-                        if row_p[stid] >= 1e-4:
-                            _upd_t(("", 0, 0), neg_inf, p_tot + float(row_lp[stid]), confs)
+                        if row_p[stid] >= cand_thresh:
+                            _upd_beam(next_t, b_key, neg_inf, p_tot + row_lp[stid], confs)
 
-                transitions = trie.next_transitions(node, dots)
+                transitions = next_transitions(node, dots)
                 if not transitions:
                     continue
-                valid = [tr for tr in transitions if tr[0] < vocab_dim and row_p[tr[0]] >= 1e-4]
-                if not valid and float(row_p[0]) < 0.90:
-                    valid = sorted(
-                        (tr for tr in transitions if tr[0] < vocab_dim),
-                        key=lambda tr: float(row_p[tr[0]]),
-                        reverse=True,
-                    )[:4]
+                valid = [
+                    tr for tr in transitions if tr[0] < vocab_dim and row_p[tr[0]] >= cand_thresh
+                ]
+                if not valid and row_p[0] < 0.88:
+                    ranked_tr = [(row_p[tr[0]], tr) for tr in transitions if tr[0] < vocab_dim]
+                    ranked_tr.sort(reverse=True)
+                    valid = [tr for _, tr in ranked_tr[:3]]
+                elif len(valid) > max_branch:
+                    ranked_v = [(row_p[tr[0]], tr) for tr in valid]
+                    ranked_v.sort(reverse=True)
+                    valid = [tr for _, tr in ranked_v[:max_branch]]
 
                 last_ch = text[-1] if text else ""
                 for tid, nxt_node, nxt_dots in valid:
-                    ch = self.vocab[tid]
-                    tok_lp = float(row_lp[tid])
-                    tok_p = float(row_p[tid])
+                    ch = vocab[tid]
+                    tok_lp = row_lp[tid]
+                    tok_p = row_p[tid]
                     if text and ch == last_ch:
                         new_confs = list(confs)
                         if new_confs and tok_p > new_confs[-1]:
                             new_confs[-1] = tok_p
-                        _upd_t((text, node, dots), neg_inf, p_nb + tok_lp, new_confs)
+                        _upd_beam(next_t, b_key, neg_inf, p_nb + tok_lp, new_confs)
                         if p_b > -1e15:
-                            _upd_t(
-                                (text + ch, nxt_node, nxt_dots),
-                                neg_inf,
-                                p_b + tok_lp,
-                                confs + [tok_p],
-                            )
+                            nxt_k = (text + ch, nxt_node, nxt_dots)
+                            dp_nb = p_b + tok_lp
+                            if nxt_k not in next_t:
+                                next_t[nxt_k] = (neg_inf, dp_nb, dp_nb, confs + [tok_p])
+                            else:
+                                _upd_beam(next_t, nxt_k, neg_inf, dp_nb, confs + [tok_p])
                     else:
-                        _upd_t(
-                            (text + ch, nxt_node, nxt_dots),
-                            neg_inf,
-                            p_tot + tok_lp,
-                            confs + [tok_p],
-                        )
+                        nxt_k = (text + ch, nxt_node, nxt_dots)
+                        dp_nb = p_tot + tok_lp
+                        if nxt_k not in next_t:
+                            next_t[nxt_k] = (neg_inf, dp_nb, dp_nb, confs + [tok_p])
+                        else:
+                            _upd_beam(next_t, nxt_k, neg_inf, dp_nb, confs + [tok_p])
 
-            beams_t = dict(
-                sorted(
-                    next_t.items(),
-                    key=lambda kv: _logaddexp(kv[1][0], kv[1][1]),
-                    reverse=True,
-                )[:beam_width]
-            )
+            ranked_t = [(v[2], k, v) for k, v in next_t.items()]
+            ranked_t.sort(reverse=True)
+            beams_t = {k: v for _, k, v in ranked_t[:beam_width]}
 
-        out_t: list[tuple[float, str, list[float]]] = []
+        if pending_blank != 0.0:
+            beams_t = {
+                k: (pt + pending_blank, neg_inf, pt + pending_blank, confs)
+                for k, (_, _, pt, confs) in beams_t.items()
+            }
+
         best_by_lower: dict[str, tuple[float, str, list[float]]] = {}
-        for (text, node, dots), (p_b, p_nb, confs) in beams_t.items():
+        for (text, node, dots), (_, _, sc, confs) in beams_t.items():
             cleaned = text.strip()
             if not cleaned:
                 continue
-            sc = _logaddexp(p_b, p_nb)
             if trie.terminal[node]:
                 sc += 0.25
             key_l = cleaned.lower()
