@@ -1,17 +1,60 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from importlib import metadata as importlib_metadata
 import os
 from pathlib import Path
 import sys
 from typing import Any, Literal, Optional
+import warnings
 
-import onnxruntime as ort
+try:
+    import onnxruntime as ort
+except ImportError as exc:
+    raise ImportError(
+        "ONNX Runtime is not installed. Install an execution provider extra matching your hardware, e.g.: "
+        'pip install "rbx-proofreader[cpu]" or pip install "rbx-proofreader[cuda]"'
+    ) from exc
 
 from ..config import get_cache_dir
 
 _DLL_HANDLES: list[Any] = []
 _DLLS_PREPARED = False
+_ORT_PACKAGES = frozenset(
+    {
+        "onnxruntime",
+        "onnxruntime-gpu",
+        "onnxruntime-directml",
+        "onnxruntime-openvino",
+    }
+)
+
+
+def _check_conflicting_ort_installs() -> list[str]:
+    """Warn if multiple onnxruntime distributions share/overwrite the same namespace."""
+    found: set[str] = set()
+    try:
+        for dist in importlib_metadata.distributions():
+            meta = getattr(dist, "metadata", None)
+            raw_name = meta.get("Name") if meta is not None else None
+            if not raw_name:
+                continue
+            norm_name = str(raw_name).lower().replace("_", "-")
+            if norm_name in _ORT_PACKAGES:
+                found.add(norm_name)
+    except Exception:
+        return []
+
+    installed = sorted(found)
+    if len(installed) > 1:
+        warnings.warn(
+            f"Multiple conflicting ONNX Runtime packages detected ({', '.join(installed)}). "
+            "Because they overwrite the same 'onnxruntime' directory, this can cause silent CPU "
+            "fallback or DLL load failures. Uninstall all onnxruntime packages and reinstall only one.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    return installed
 
 
 def _prepare_gpu_dll_paths() -> None:
@@ -107,6 +150,7 @@ class RuntimeBackend:
         self.device = device.lower().strip()
         self.precision = precision.lower().strip()
         self.cache_dir = cache_dir or get_cache_dir()
+        _check_conflicting_ort_installs()
         if self.device != "cpu":
             _prepare_gpu_dll_paths()
         self.available_providers = set(ort.get_available_providers())
@@ -177,6 +221,7 @@ class RuntimeBackend:
         self,
         model_path: Path,
         trt_shape_profile: Optional[tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]] = None,
+        trt_input_name: Optional[str] = None,
     ) -> tuple[ort.InferenceSession, str]:
         """Instantiate an InferenceSession, falling back down the EP chain if init fails."""
         if not model_path.exists():
@@ -190,7 +235,15 @@ class RuntimeBackend:
         trt_profile_opts: dict[str, Any] = {}
         if trt_shape_profile is not None and "TensorrtExecutionProvider" in self.selection.fallback_chain:
             min_s, opt_s, max_s = trt_shape_profile
-            inp_name = self._peek_input_name(model_path)
+            inp_name = trt_input_name
+            if not inp_name:
+                try:
+                    import onnx  # optional lightweight metadata read when onnx is installed
+
+                    model_proto = onnx.load(str(model_path), load_external_data=False)
+                    inp_name = model_proto.graph.input[0].name
+                except Exception:
+                    inp_name = self._peek_input_name(model_path)
             trt_profile_opts = {
                 "trt_profile_min_shapes": f"{inp_name}:{'x'.join(map(str, min_s))}",
                 "trt_profile_opt_shapes": f"{inp_name}:{'x'.join(map(str, opt_s))}",

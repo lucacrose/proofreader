@@ -52,8 +52,14 @@ class ONNXDetector:
         backend: RuntimeBackend,
         class_names: Optional[dict[int, str]] = None,
         nms_iou_threshold: float = DEFAULT_NMS_IOU_THRESHOLD,
+        input_name: str = "images",
     ):
-        self.session, self.provider = backend.create_session(model_path)
+        det_w, det_h = DETECTOR_INPUT_SIZE
+        self.session, self.provider = backend.create_session(
+            model_path,
+            trt_shape_profile=((1, 3, det_h, det_w), (4, 3, det_h, det_w), (16, 3, det_h, det_w)),
+            trt_input_name=input_name,
+        )
         self.input_meta = self.session.get_inputs()[0]
         self.input_name = self.input_meta.name
         self.input_dtype = np.float16 if "float16" in self.input_meta.type else np.float32
@@ -190,18 +196,23 @@ class ONNXDetector:
             return [self.detect(images[0], conf_threshold=conf_threshold)]
 
         prepped = [self._preprocess(img) for img in images]
-        batch_tensor = np.concatenate([p[0] for p in prepped], axis=0)
-        try:
-            outputs = self.session.run(None, {self.input_name: batch_tensor})[0]
-            results: list[list[Detection]] = []
-            for idx, (img, (_, scale, (pad_x, pad_y))) in enumerate(zip(images, prepped)):
-                oh, ow = img.shape[:2]
-                results.append(
-                    self._postprocess_single(
-                        outputs[idx], ow, oh, scale, pad_x, pad_y, conf_threshold
+        max_batch = 16
+        results: list[list[Detection]] = []
+        for start in range(0, len(images), max_batch):
+            sub_images = images[start : start + max_batch]
+            sub_prepped = prepped[start : start + max_batch]
+            batch_tensor = np.concatenate([p[0] for p in sub_prepped], axis=0)
+            try:
+                outputs = self.session.run(None, {self.input_name: batch_tensor})[0]
+                for idx, (img, (_, scale, (pad_x, pad_y))) in enumerate(zip(sub_images, sub_prepped)):
+                    oh, ow = img.shape[:2]
+                    results.append(
+                        self._postprocess_single(
+                            outputs[idx], ow, oh, scale, pad_x, pad_y, conf_threshold
+                        )
                     )
-                )
-            return results
-        except Exception:
-            # Static-batch ONNX fallback when model batch dim is fixed at 1
-            return [self.detect(img, conf_threshold=conf_threshold) for img in images]
+            except Exception:
+                # Static-batch ONNX fallback when model batch dim is fixed at 1
+                for img in sub_images:
+                    results.append(self.detect(img, conf_threshold=conf_threshold))
+        return results

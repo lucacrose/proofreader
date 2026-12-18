@@ -19,11 +19,24 @@ class VisualEmbedder:
         model_path: Path,
         prototypes_path: Path,
         backend: RuntimeBackend,
+        input_name: str = "images",
     ):
         bank = np.load(prototypes_path, allow_pickle=False)
         embs = bank["embeddings"].astype(np.float32)
-        norms = np.maximum(np.linalg.norm(embs, axis=1, keepdims=True), 1e-12)
-        self.prototypes = (embs / norms).astype(np.float32)
+        norms = np.maximum(np.linalg.norm(embs, axis=-1, keepdims=True), 1e-12)
+        embs = (embs / norms).astype(np.float32)
+        if embs.ndim == 3:
+            self.num_classes, self.num_subcenters, self.embedding_dim = embs.shape
+        elif embs.ndim == 2:
+            self.num_classes, self.embedding_dim = embs.shape
+            self.num_subcenters = 1
+        else:
+            raise ValueError(f"Expected 2D or 3D prototype array, got shape {embs.shape}")
+
+        self.prototypes = embs
+        self.prototypes_flat = np.ascontiguousarray(
+            embs.reshape(self.num_classes * self.num_subcenters, self.embedding_dim)
+        )
         self.item_ids = bank["item_ids"].astype(np.int64)
         self.id_to_index = {int(iid): idx for idx, iid in enumerate(self.item_ids.tolist())}
 
@@ -48,6 +61,7 @@ class VisualEmbedder:
         self.session, self.provider = backend.create_session(
             model_path,
             trt_shape_profile=((1, 3, th, tw), (8, 3, th, tw), (32, 3, th, tw)),
+            trt_input_name=input_name,
         )
         self.input_meta = self.session.get_inputs()[0]
         self.input_name = self.input_meta.name
@@ -72,7 +86,7 @@ class VisualEmbedder:
 
     def encode_crops(self, crops_bgr: list[np.ndarray]) -> np.ndarray:
         if not crops_bgr:
-            return np.zeros((0, self.prototypes.shape[1]), dtype=np.float32)
+            return np.zeros((0, self.embedding_dim), dtype=np.float32)
         batch_tensor = self.preprocess_crops(crops_bgr)
         max_batch = 32
         chunks: list[np.ndarray] = []
@@ -105,13 +119,19 @@ class VisualEmbedder:
             return []
 
         embs = self.encode_crops(crops_bgr)
-        cosines = embs @ self.prototypes.T  # (B, N)
+        cos_all = embs @ self.prototypes_flat.T
+        if self.num_subcenters > 1:
+            cosines = cos_all.reshape(
+                len(crops_bgr), self.num_classes, self.num_subcenters
+            ).max(axis=-1)
+        else:
+            cosines = cos_all
         scaled_logits = (cosines * self.logit_scale) / self.temperature
         scaled_logits = scaled_logits - np.max(scaled_logits, axis=1, keepdims=True)
         exp_logits = np.exp(scaled_logits)
         probs = exp_logits / np.sum(exp_logits, axis=1, keepdims=True)
 
-        k = min(max(2, top_k), self.prototypes.shape[0])
+        k = min(max(2, top_k), self.num_classes)
         results: list[VisualMatchResult] = []
         for i in range(len(crops_bgr)):
             row_probs = probs[i]
