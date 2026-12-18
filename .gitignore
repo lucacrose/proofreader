@@ -28,9 +28,14 @@ src/assets/thumbnails/*
 !src/assets/thumbnails/.gitkeep
 src/assets/weights/*
 !src/assets/weights/.gitkeep
+src/assets/release_*/
+src/assets/_onnx_tmp/
 src/assets/item_database.json
 src/assets/class_mapping.json
 src/assets/clip-vit-base-patch32
+src/assets/*.npz
+src/assets/*.json
+src/assets/*.onnx
 
 # --- Training ---
 src/proofreader/train/emulator/backgrounds/*
