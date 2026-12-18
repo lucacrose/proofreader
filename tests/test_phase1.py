@@ -174,12 +174,60 @@ class TestMetrics(unittest.TestCase):
         self.assertAlmostEqual(evaluate.compute_ece([1.0, 0.0], [1, 0]), 0.0)
         self.assertAlmostEqual(evaluate.compute_brier([1.0, 0.0], [1, 0]), 0.0)
         self.assertAlmostEqual(evaluate.compute_auroc([0.9, 0.8, 0.2], [1, 1, 0]), 1.0)
+        # Verify ties handling: pos=[0.5, 0.8], neg=[0.5, 0.2] -> wins = (1 + 0.5) + (1 + 1) = 3.5 / 4 = 0.875
+        self.assertAlmostEqual(evaluate.compute_auroc([0.5, 0.8, 0.5, 0.2], [1, 1, 0, 0]), 0.875)
 
         preds = [[_det(0, "item_card", 10, 10, 110, 110, conf=0.9)]]
         gts = [[{"class_id": 0, "bbox_xyxy": [10, 10, 110, 110]}]]
         map_res = evaluate.compute_coco_map(preds, gts)
         self.assertAlmostEqual(map_res["mAP50"], 1.0)
         self.assertAlmostEqual(map_res["mAP50_95"], 1.0)
+
+    def test_missed_detections_excluded_from_calibration(self):
+        cand_ok = ItemCandidate(101, "Domino Crown", 0.90, 0.90, 0.85, None)
+        pred_item = ItemPrediction(
+            top_k=[cand_ok],
+            det_confidence=0.95,
+            card_bbox=(10, 10, 110, 210),
+            thumb_bbox=(15, 15, 105, 105),
+            name_bbox=None,
+            visual_margin=0.90,
+            ocr_triggered=False,
+            ocr_raw_text=None,
+            ocr_confidence=None,
+            decision_source="visual_fastpath",
+        )
+        pred_miss_one = TradePrediction(
+            outgoing=TradeSidePrediction(items=[pred_item]),
+            incoming=TradeSidePrediction(),
+            detections=[],
+            split_y=300.0,
+            split_method="single_side",
+            image_size=(800, 600),
+            model_version="2.0.0",
+            provider="CPUExecutionProvider",
+            latency=LatencyBreakdown(1.0, 2.0, 0.1, 1.0, 0.0, 0.1, 4.2),
+        )
+        rec = {
+            "outgoing": {
+                "robux_value": 0,
+                "items": [
+                    {"id": 101, "name": "Domino Crown", "bbox_xyxy": [10, 10, 110, 210]},
+                    {"id": 102, "name": "Clockwork Shades", "bbox_xyxy": [200, 10, 300, 210]},
+                ],
+            },
+            "incoming": {"robux_value": 0, "items": []},
+        }
+        report = evaluate.evaluate_predictions([rec], [pred_miss_one])
+        self.assertEqual(report["classification"]["num_items"], 2)
+        self.assertEqual(report["classification"]["num_matched_items"], 1)
+        self.assertEqual(report["classification"]["missed_detections"], 1)
+        self.assertAlmostEqual(report["classification"]["top1_accuracy"], 0.5)
+        self.assertAlmostEqual(report["classification"]["top1_matched_accuracy"], 1.0)
+        # ECE is computed strictly on matched item (conf=0.90, correct=1 -> |1.0 - 0.90| = 0.10)
+        self.assertEqual(report["calibration"]["num_samples"], 1)
+        self.assertAlmostEqual(report["calibration"]["ece_15"], 0.10)
+        self.assertIsNone(report["calibration"]["auroc"])
 
 
 if __name__ == "__main__":

@@ -65,6 +65,11 @@ class TestPhase2DataPipeline(unittest.TestCase):
                 setup_items.THUMBNAILS_DIR = orig_thumbs
                 setup_items.TRAIN_THUMBNAILS_DIR = orig_train
 
+    def test_setup_items_requests_png_format(self):
+        source = Path(setup_items.__file__).read_text(encoding="utf-8")
+        self.assertIn('"format": "Png"', source)
+        self.assertNotIn('"format": "webp"', source)
+
 
 if __name__ == "__main__":
     unittest.main()

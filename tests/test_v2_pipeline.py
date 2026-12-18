@@ -3,6 +3,8 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import MagicMock, patch
+import warnings
 
 import numpy as np
 
@@ -10,10 +12,18 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 from proofreader.assets import AssetManager, compute_sha256, verify_sha256
+from proofreader.engine import TradeEngine
 from proofreader.pipeline.detector import ONNXDetector, _letterbox
+from proofreader.pipeline.embedder import VisualEmbedder
 from proofreader.pipeline.fusion import FusionConfig, MultimodalFusion, VisualMatchResult
-from proofreader.pipeline.ocr import ONNXTextRecognizer, _split_multiline_crop
-from proofreader.runtime.backend import RuntimeBackend
+from proofreader.pipeline.ocr import OCRTextResult, ONNXTextRecognizer, _load_vocab, _split_multiline_crop
+from proofreader.runtime.backend import RuntimeBackend, _check_conflicting_ort_installs
+from proofreader.schema import Detection
+
+
+class _FakeDist:
+    def __init__(self, name: str):
+        self.metadata = {"Name": name}
 
 
 class TestRuntimeBackend(unittest.TestCase):
@@ -34,6 +44,27 @@ class TestRuntimeBackend(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             RuntimeBackend(device="nonexistent_device")
+
+    def test_conflicting_ort_distributions_warning(self):
+        with patch(
+            "proofreader.runtime.backend.importlib_metadata.distributions",
+            return_value=[_FakeDist("onnxruntime"), _FakeDist("onnxruntime-gpu")],
+        ):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                found = _check_conflicting_ort_installs()
+                self.assertEqual(found, ["onnxruntime", "onnxruntime-gpu"])
+                self.assertTrue(any("Conflicting" in str(w.message) or "conflicting" in str(w.message) for w in caught))
+
+        with patch(
+            "proofreader.runtime.backend.importlib_metadata.distributions",
+            return_value=[_FakeDist("onnxruntime-gpu")],
+        ):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                found = _check_conflicting_ort_installs()
+                self.assertEqual(found, ["onnxruntime-gpu"])
+                self.assertEqual(len(caught), 0)
 
 
 class TestDetectorPostprocess(unittest.TestCase):
@@ -85,7 +116,70 @@ class TestOCRAndMultiline(unittest.TestCase):
         self.assertEqual(res.text, "02,0")
         self.assertEqual(ONNXTextRecognizer.parse_robux_int(res.text), 20)
         self.assertEqual(len(res.char_confidences), 4)
-        self.assertAlmostEqual(res.confidence, 0.74406878, places=4)
+        expected_geom = (0.35 * 0.35 * 0.65 * 0.80) ** 0.25
+        self.assertAlmostEqual(res.confidence, expected_geom, places=4)
+
+        # Garbage letter-heavy crop forced through masked Robux decoding must stay low-confidence
+        garbage_probs = np.array(
+            [
+                [0.01, 0.02, 0.01, 0.01, 0.90, 0.03, 0.01, 0.01],  # 'A'=0.90, '0'=0.02
+                [0.01, 0.01, 0.03, 0.01, 0.02, 0.90, 0.01, 0.01],  # 'B'=0.90, '1'=0.03
+            ],
+            dtype=np.float32,
+        )
+        garbage_res = rec._decode_ctc(garbage_probs, masked_robux=True)
+        self.assertLess(garbage_res.confidence, 0.15)
+
+    def test_load_vocab_and_constant_padding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp)
+            p_no_space = tpath / "vocab1.txt"
+            p_no_space.write_text("0\n1\na\n", encoding="utf-8")
+            self.assertEqual(_load_vocab(p_no_space), ["<blank>", "0", "1", "a", " "])
+
+            p_with_space = tpath / "vocab2.txt"
+            p_with_space.write_text("0\n1\n \n", encoding="utf-8")
+            self.assertEqual(_load_vocab(p_with_space), ["<blank>", "0", "1", " "])
+            self.assertEqual(_load_vocab(p_with_space, vocab_dim=5), ["<blank>", "0", "1", " ", " "])
+
+        # Verify constant median padding prevents smearing a dark rightmost stroke across padded columns
+        captured_tensors = []
+
+        class _FakeMeta:
+            def __init__(self, name, shape, typ):
+                self.name = name
+                self.shape = shape
+                self.type = typ
+
+        class _FakeSession:
+            def get_inputs(self):
+                return [_FakeMeta("x", ["b", 3, 48, "w"], "tensor(float)")]
+
+            def get_outputs(self):
+                return [_FakeMeta("y", ["b", 10, 8], "tensor(float)")]
+
+            def run(self, _, feed):
+                t = next(iter(feed.values()))
+                captured_tensors.append(t.copy())
+                out = np.zeros((t.shape[0], 10, 8), dtype=np.float32)
+                out[:, :, 0] = 1.0
+                return [out]
+
+        rec = ONNXTextRecognizer.__new__(ONNXTextRecognizer)
+        rec.session = _FakeSession()
+        rec.input_name = "x"
+        rec.input_dtype = np.float32
+        rec.vocab = ["<blank>", "0", "1", "2", "A", "B", "O", " "]
+        rec.width_bucket_step = 32
+
+        # Bright background with a dark glyph stroke only on rows 14..34 of the rightmost column
+        strip = np.full((48, 30, 3), 240, dtype=np.uint8)
+        strip[14:34, -1:, :] = 10
+        rec._prepare_strip = lambda s: s
+        # Pad from width 30 -> 32; median over last 2 columns stays background white (240) instead of smearing 10
+        rec._run_bucketed_inference([strip])
+        self.assertEqual(len(captured_tensors), 1)
+        self.assertGreater(float(captured_tensors[0][0, 0, 24, 31]), 0.5)
 
 
 class TestMultimodalFusion(unittest.TestCase):
@@ -139,6 +233,86 @@ class TestMultimodalFusion(unittest.TestCase):
         self.assertEqual(pred.id, 102)
         self.assertEqual(pred.name, "Clockwork Shades")
 
+    def test_ocr_fuzzy_backfill_for_visual_candidates(self):
+        # Catalog > 10 items sharing prefix so item 215 stays outside ocr_top_k(limit=10)
+        db = [{"id": 200 + i, "name": f"Golden Crown {chr(65 + i)}"} for i in range(15)]
+        db.append({"id": 215, "name": "Golden Crown"})
+        fusion = MultimodalFusion(
+            item_db=db,
+            id_to_index={it["id"]: idx for idx, it in enumerate(db)},
+            config=FusionConfig(),
+        )
+        full_probs = np.full(len(db), 0.01, dtype=np.float32)
+        full_cos = np.full(len(db), 0.25, dtype=np.float32)
+        full_probs[15] = 0.60
+        full_cos[15] = 0.62
+        vis = VisualMatchResult(
+            top_k_ids=[215, 200, 201],
+            top_k_probs=[0.60, 0.05, 0.05],
+            top_k_cosines=[0.62, 0.30, 0.30],
+            visual_margin=0.55,
+            full_probs=full_probs,
+            full_cosines=full_cos,
+        )
+        pred = fusion.fuse_item(
+            det_confidence=0.90,
+            card_bbox=(0, 0, 100, 200),
+            thumb_bbox=(5, 5, 95, 95),
+            name_bbox=(5, 100, 95, 130),
+            visual=vis,
+            ocr_raw_text="Golden Crown Z",
+            ocr_confidence=0.90,
+            ocr_triggered=True,
+            top_k=3,
+        )
+        cand_215 = next(c for c in pred.top_k if c.id == 215)
+        self.assertIsNotNone(cand_215.ocr_score)
+        self.assertGreater(cand_215.ocr_score, 0.7)
+
+    def test_in_dist_low_prob_vs_true_ood(self):
+        # (a) Low-prob in-distribution visual+OCR match should NOT become "unresolved"
+        vis_in = VisualMatchResult(
+            top_k_ids=[101, 102, 103],
+            top_k_probs=[1e-4, 5e-5, 1e-5],
+            top_k_cosines=[0.45, 0.35, 0.20],
+            visual_margin=5e-5,
+        )
+        pred_in = self.fusion.fuse_item(
+            det_confidence=0.85,
+            card_bbox=(0, 0, 100, 200),
+            thumb_bbox=(5, 5, 95, 95),
+            name_bbox=(5, 100, 95, 130),
+            visual=vis_in,
+            ocr_raw_text="Domino Crown",
+            ocr_confidence=0.80,
+            ocr_triggered=True,
+            top_k=3,
+        )
+        self.assertEqual(pred_in.decision_source, "multimodal_fusion")
+        self.assertEqual(pred_in.id, 101)
+        self.assertGreater(pred_in.confidence, 0.50)
+
+        # (b) True OOD (weak cosine < 0.35 and weak OCR < 0.50) -> "unresolved" with capped confidence
+        vis_ood = VisualMatchResult(
+            top_k_ids=[101, 102, 103],
+            top_k_probs=[0.40, 0.35, 0.25],
+            top_k_cosines=[0.18, 0.15, 0.10],
+            visual_margin=0.05,
+        )
+        pred_ood = self.fusion.fuse_item(
+            det_confidence=0.80,
+            card_bbox=(0, 0, 100, 200),
+            thumb_bbox=(5, 5, 95, 95),
+            name_bbox=(5, 100, 95, 130),
+            visual=vis_ood,
+            ocr_raw_text="qqqqq",
+            ocr_confidence=0.40,
+            ocr_triggered=True,
+            top_k=3,
+        )
+        self.assertEqual(pred_ood.decision_source, "unresolved")
+        self.assertLess(pred_ood.confidence, 0.55)
+
 
 class TestAssetManager(unittest.TestCase):
     def test_local_bundle_sha256_validation(self):
@@ -188,6 +362,207 @@ class TestAssetManager(unittest.TestCase):
             (bdir / "embedder_fp16.onnx").write_bytes(b"corrupted")
             with self.assertRaises(ValueError):
                 AssetManager(bundle_dir=bdir).ensure_bundle(precision="fp16")
+
+
+class TestSubcenterEmbedderAndBatchEngine(unittest.TestCase):
+    def test_2d_and_3d_subcenter_prototypes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            emb_vec = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
+
+            p2d = tdir / "proto_2d.npz"
+            np.savez(
+                p2d,
+                embeddings=emb_vec.astype(np.float16),
+                item_ids=np.array([10, 20], dtype=np.int64),
+                logit_scale=np.array(30.0, dtype=np.float32),
+                temperature=np.array(1.0, dtype=np.float32),
+                input_size=np.array(224, dtype=np.int64),
+                mean=np.array([0.485, 0.456, 0.406], dtype=np.float32),
+                std=np.array([0.229, 0.224, 0.225], dtype=np.float32),
+            )
+
+            # 3D (2 classes, 2 subcenters each, dim 2)
+            sub_embs = np.array(
+                [
+                    [[1.0, 0.0], [0.0, 0.2]],  # class 10: sub0=(1,0), sub1=(0,1) normalized
+                    [[0.0, -1.0], [0.6, 0.8]],  # class 20: sub1=(0.6, 0.8)
+                ],
+                dtype=np.float16,
+            )
+            p3d = tdir / "proto_3d.npz"
+            np.savez(
+                p3d,
+                embeddings=sub_embs,
+                item_ids=np.array([10, 20], dtype=np.int64),
+                logit_scale=np.array(30.0, dtype=np.float32),
+                temperature=np.array(1.0, dtype=np.float32),
+                input_size=np.array(224, dtype=np.int64),
+                mean=np.array([0.485, 0.456, 0.406], dtype=np.float32),
+                std=np.array([0.229, 0.224, 0.225], dtype=np.float32),
+            )
+
+            class _MockInp:
+                name = "images"
+                type = "tensor(float)"
+
+            class _MockSess:
+                def get_inputs(self):
+                    return [_MockInp()]
+
+                def run(self, _, feed):
+                    b = next(iter(feed.values())).shape[0]
+                    # Batch 0 aligns with (1, 0), Batch 1 aligns with (0.6, 0.8)
+                    out = np.array([[1.0, 0.0], [0.6, 0.8]], dtype=np.float32)[:b]
+                    return [out]
+
+            fake_backend = MagicMock()
+            fake_backend.create_session.return_value = (_MockSess(), "CPUExecutionProvider")
+
+            dummy_onnx = tdir / "emb.onnx"
+            dummy_onnx.write_bytes(b"mock")
+            crops = [np.zeros((32, 32, 3), dtype=np.uint8), np.zeros((32, 32, 3), dtype=np.uint8)]
+
+            ve2 = VisualEmbedder(dummy_onnx, p2d, fake_backend)
+            self.assertEqual(ve2.num_subcenters, 1)
+            res2 = ve2.match_crops(crops, top_k=2, return_full=True)
+            self.assertEqual(res2[0].top_k_ids[0], 10)
+            self.assertAlmostEqual(float(res2[0].full_cosines[0]), 1.0, places=3)
+
+            ve3 = VisualEmbedder(dummy_onnx, p3d, fake_backend)
+            self.assertEqual(ve3.num_subcenters, 2)
+            res3 = ve3.match_crops(crops, top_k=2, return_full=True)
+            self.assertEqual(res3[0].top_k_ids[0], 10)
+            self.assertEqual(res3[1].top_k_ids[0], 20)
+            self.assertAlmostEqual(float(res3[1].full_cosines[1]), 1.0, places=3)
+
+    def test_fp16_cpu_fallback_switches_to_int8(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp)
+            names = [
+                "detector_fp16.onnx",
+                "embedder_fp16.onnx",
+                "ocr_rec_fp16.onnx",
+                "detector_int8.onnx",
+                "embedder_int8.onnx",
+                "ocr_rec_fp32.onnx",
+                "prototypes.npz",
+                "fusion_config.json",
+                "ocr_vocab.txt",
+                "item_database.json",
+            ]
+            entries = {}
+            for n in names:
+                p = bdir / n
+                if n == "item_database.json":
+                    p.write_text(json.dumps([{"id": 101, "name": "Domino Crown"}]), encoding="utf-8")
+                elif n == "fusion_config.json":
+                    p.write_text(json.dumps({"weights": [1.0, 2.5, 4.5]}), encoding="utf-8")
+                elif n == "ocr_vocab.txt":
+                    p.write_text("0\n1\n", encoding="utf-8")
+                elif n == "prototypes.npz":
+                    np.savez(
+                        p,
+                        embeddings=np.ones((1, 2, 4), dtype=np.float16),
+                        item_ids=np.array([101], dtype=np.int64),
+                        input_size=np.array(224, dtype=np.int64),
+                    )
+                else:
+                    p.write_bytes(b"payload-" + n.encode("utf-8"))
+                entries[n] = {"filename": n, "size": p.stat().st_size, "sha256": compute_sha256(p)}
+
+            manifest = {
+                "version": "2.0.0",
+                "shared": {k: entries[k] for k in ("prototypes.npz", "fusion_config.json", "ocr_vocab.txt", "item_database.json")},
+                "bundles": {
+                    "fp16": {"detector": entries["detector_fp16.onnx"], "embedder": entries["embedder_fp16.onnx"], "ocr_rec": entries["ocr_rec_fp16.onnx"]},
+                    "int8": {"detector": entries["detector_int8.onnx"], "embedder": entries["embedder_int8.onnx"], "ocr_rec": entries["ocr_rec_fp32.onnx"]},
+                },
+            }
+            (bdir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+            fake_det_fp16 = MagicMock(provider="CPUExecutionProvider")
+            fake_det_int8 = MagicMock(provider="CPUExecutionProvider")
+            det_calls = []
+
+            def _det_factory(path, backend):
+                det_calls.append(Path(path).name)
+                return fake_det_fp16 if "fp16" in str(path) else fake_det_int8
+
+            fake_gpu_backend = MagicMock()
+            fake_gpu_backend.precision = "auto"
+            fake_gpu_backend.selection = MagicMock(provider="CUDAExecutionProvider", bundle_precision="fp16")
+            fake_cpu_backend = MagicMock()
+            fake_cpu_backend.precision = "int8"
+            fake_cpu_backend.selection = MagicMock(provider="CPUExecutionProvider", bundle_precision="int8")
+
+            with patch("proofreader.engine.RuntimeBackend", side_effect=[fake_gpu_backend, fake_cpu_backend]), \
+                 patch("proofreader.engine.ONNXDetector", side_effect=_det_factory), \
+                 patch("proofreader.engine.VisualEmbedder", return_value=MagicMock(provider="CPUExecutionProvider", id_to_index={101: 0})), \
+                 patch("proofreader.engine.ONNXTextRecognizer", return_value=MagicMock(provider="CPUExecutionProvider")):
+                with warnings.catch_warnings(record=True):
+                    warnings.simplefilter("always")
+                    eng = TradeEngine(device="auto", precision="auto", bundle_dir=bdir)
+
+            self.assertEqual(eng.assets.precision, "int8")
+            self.assertEqual(det_calls, ["detector_fp16.onnx", "detector_int8.onnx"])
+            self.assertEqual(eng.provider, "CPUExecutionProvider")
+
+    def test_analyze_batch_invokes_each_stage_once(self):
+        from proofreader.pipeline.resolver import SpatialResolver
+
+        eng = TradeEngine.__new__(TradeEngine)
+        eng.default_top_k = 3
+        eng.model_version = "2.0.0"
+        eng.provider = "CUDAExecutionProvider"
+        eng.resolver = SpatialResolver()
+        eng.fusion = MultimodalFusion(
+            item_db=[{"id": 101, "name": "Domino Crown"}],
+            id_to_index={101: 0},
+            config=FusionConfig(),
+        )
+
+        # Each image has 1 card failing fastpath + 1 robux box
+        def _fake_dets(*args, **kwargs):
+            n = len(args[0])
+            det = [
+                Detection(0, "item_card", 0.95, (10, 50, 150, 250), (0.01, 0.08, 0.2, 0.4)),
+                Detection(1, "item_thumb", 0.95, (20, 60, 140, 180), (0.02, 0.1, 0.18, 0.3)),
+                Detection(2, "item_name", 0.90, (20, 185, 140, 230), (0.02, 0.3, 0.18, 0.38)),
+                Detection(3, "robux_line", 0.90, (10, 260, 200, 300), (0.01, 0.43, 0.25, 0.5)),
+                Detection(4, "robux_value", 0.90, (120, 265, 190, 295), (0.15, 0.44, 0.24, 0.49)),
+            ]
+            return [list(det) for _ in range(n)]
+
+        eng.detector = MagicMock()
+        eng.detector.detect_batch.side_effect = _fake_dets
+
+        eng.embedder = MagicMock()
+        eng.embedder.match_crops.side_effect = lambda crops, **kw: [
+            VisualMatchResult([101], [0.55], [0.52], 0.50) for _ in crops
+        ]
+
+        eng.ocr = MagicMock()
+        eng.ocr.recognize_batch.side_effect = lambda names, robux: (
+            [OCRTextResult("Domino Crown", 0.95, [0.95] * 12) for _ in names],
+            [OCRTextResult("1,250", 0.98, [0.98] * 5) for _ in robux],
+        )
+        eng.ocr.parse_robux_int = ONNXTextRecognizer.parse_robux_int
+
+        imgs = [np.zeros((600, 800, 3), dtype=np.uint8) for _ in range(3)]
+        preds = eng.analyze_batch(imgs, conf_threshold=0.25, top_k=3)
+
+        self.assertEqual(len(preds), 3)
+        self.assertEqual(eng.detector.detect_batch.call_count, 1)
+        self.assertEqual(eng.embedder.match_crops.call_count, 1)
+        self.assertEqual(eng.ocr.recognize_batch.call_count, 1)
+        self.assertEqual(len(eng.embedder.match_crops.call_args[0][0]), 3)
+        self.assertEqual(len(eng.ocr.recognize_batch.call_args[0][0]), 3)
+        self.assertEqual(len(eng.ocr.recognize_batch.call_args[0][1]), 3)
+        for p in preds:
+            self.assertEqual(p.outgoing.item_count, 1)
+            self.assertEqual(p.outgoing.items[0].id, 101)
+            self.assertEqual(p.outgoing.robux_value, 1250)
 
 
 if __name__ == "__main__":
