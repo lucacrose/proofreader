@@ -98,18 +98,29 @@ def compute_brier(confidences: list[float], correct: list[int]) -> float:
 
 
 def compute_auroc(scores: list[float], labels: list[int]) -> Optional[float]:
-    pos = [s for s, y in zip(scores, labels) if y == 1]
-    neg = [s for s, y in zip(scores, labels) if y == 0]
-    if not pos or not neg:
+    if not scores or len(scores) != len(labels):
         return None
-    wins = 0.0
-    for p in pos:
-        for n in neg:
-            if p > n:
-                wins += 1.0
-            elif p == n:
-                wins += 0.5
-    return wins / (len(pos) * len(neg))
+    y = np.asarray(labels, dtype=np.int64)
+    s = np.asarray(scores, dtype=np.float64)
+    n_pos = int(np.sum(y == 1))
+    n_neg = int(np.sum(y == 0))
+    if n_pos == 0 or n_neg == 0:
+        return None
+
+    order = np.argsort(s, kind="mergesort")
+    sorted_s = s[order]
+    ranks = np.empty(len(s), dtype=np.float64)
+    i = 0
+    while i < len(sorted_s):
+        j = i + 1
+        while j < len(sorted_s) and sorted_s[j] == sorted_s[i]:
+            j += 1
+        avg_rank = 0.5 * (i + j - 1) + 1.0
+        ranks[order[i:j]] = avg_rank
+        i = j
+
+    pos_rank_sum = float(np.sum(ranks[y == 1]))
+    return (pos_rank_sum - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg)
 
 
 def compute_risk_coverage(
@@ -306,8 +317,9 @@ def evaluate_predictions(
     top3_hits: list[int] = []
     top5_hits: list[int] = []
     rr_list: list[float] = []
-    confidences: list[float] = []
-    correct_flags: list[int] = []
+    matched_confidences: list[float] = []
+    matched_correct: list[int] = []
+    missed_detections = 0
 
     ocr_preds: list[str] = []
     ocr_refs: list[str] = []
@@ -383,12 +395,11 @@ def evaluate_predictions(
                 gt_id = int(gt_item["id"])
                 gt_name = str(gt_item.get("name", ""))
                 if matched_pred is None:
+                    missed_detections += 1
                     top1_hits.append(0)
                     top3_hits.append(0)
                     top5_hits.append(0)
                     rr_list.append(0.0)
-                    confidences.append(0.0)
-                    correct_flags.append(0)
                     continue
 
                 cand_ids = [c.id for c in matched_pred.top_k]
@@ -402,8 +413,8 @@ def evaluate_predictions(
                 else:
                     rr_list.append(0.0)
 
-                confidences.append(float(matched_pred.confidence))
-                correct_flags.append(is_top1)
+                matched_confidences.append(float(matched_pred.confidence))
+                matched_correct.append(is_top1)
 
                 if matched_pred.ocr_triggered and matched_pred.ocr_raw_text is not None and gt_name:
                     ocr_preds.append(matched_pred.ocr_raw_text.lower().strip())
@@ -435,16 +446,20 @@ def evaluate_predictions(
         "detection": det_metrics,
         "classification": {
             "num_items": len(top1_hits),
+            "num_matched_items": len(matched_confidences),
+            "missed_detections": missed_detections,
             "top1_accuracy": float(np.mean(top1_hits)) if top1_hits else 0.0,
+            "top1_matched_accuracy": float(np.mean(matched_correct)) if matched_correct else 0.0,
             "top3_accuracy": float(np.mean(top3_hits)) if top3_hits else 0.0,
             "top5_accuracy": float(np.mean(top5_hits)) if top5_hits else 0.0,
             "mrr": float(np.mean(rr_list)) if rr_list else 0.0,
         },
         "calibration": {
-            "ece_15": compute_ece(confidences, correct_flags, n_bins=15),
-            "brier_score": compute_brier(confidences, correct_flags),
-            "auroc": compute_auroc(confidences, correct_flags),
-            "risk_coverage": compute_risk_coverage(confidences, correct_flags),
+            "num_samples": len(matched_confidences),
+            "ece_15": compute_ece(matched_confidences, matched_correct, n_bins=15),
+            "brier_score": compute_brier(matched_confidences, matched_correct),
+            "auroc": compute_auroc(matched_confidences, matched_correct),
+            "risk_coverage": compute_risk_coverage(matched_confidences, matched_correct),
         },
         "ocr": {
             "num_ocr_items": len(ocr_preds),

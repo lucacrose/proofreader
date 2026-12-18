@@ -277,15 +277,22 @@ def build_prototype_bank(
     thumb_weight: float = 0.20,
     num_workers: int = 4,
 ) -> np.ndarray:
-    """Compute final L2-normalized prototypes blending clean thumbnails and training crops."""
+    """Compute final L2-normalized 2-subcenter prototypes (dark/light) for all items."""
     model.eval()
     dark_bank, light_bank = compute_clean_thumbnail_prototypes(
         model, catalog_ids, thumbnails_dir, val_tf, device
     )
     clean_bank = F.normalize(0.5 * dark_bank + 0.5 * light_bank, p=2, dim=-1)
+    dim = model.embedding_dim
 
-    crop_sums = torch.zeros_like(clean_bank)
-    crop_counts = torch.zeros(len(catalog_ids), dtype=torch.float32)
+    # Sub-center 0 = dark UI polarity (< 128 border luminance), sub-center 1 = light UI polarity (>= 128)
+    polar_sums = torch.zeros((2, len(catalog_ids), dim), dtype=torch.float32)
+    polar_counts = torch.zeros((2, len(catalog_ids)), dtype=torch.float32)
+    all_sums = torch.zeros((len(catalog_ids), dim), dtype=torch.float32)
+    all_counts = torch.zeros(len(catalog_ids), dtype=torch.float32)
+
+    mean_t = torch.tensor(model.mean, dtype=torch.float32).view(1, 3, 1, 1)
+    std_t = torch.tensor(model.std, dtype=torch.float32).view(1, 3, 1, 1)
 
     loader = DataLoader(
         CropDataset(train_samples, val_tf),
@@ -295,26 +302,66 @@ def build_prototype_bank(
         pin_memory=(device.type == "cuda"),
     )
     for imgs, labels in loader:
-        embs = model(imgs.to(device, non_blocking=True)).cpu()
-        for emb, lbl in zip(embs, labels.tolist()):
-            crop_sums[lbl] += emb
-            crop_counts[lbl] += 1.0
+        unnorm = (imgs * std_t + mean_t).clamp(0.0, 1.0) * 255.0
+        lum = 0.299 * unnorm[:, 0] + 0.587 * unnorm[:, 1] + 0.114 * unnorm[:, 2]
+        b_px = max(1, min(4, lum.shape[1] // 16))
+        border_vals = torch.cat(
+            [
+                lum[:, :b_px, :].reshape(lum.shape[0], -1),
+                lum[:, -b_px:, :].reshape(lum.shape[0], -1),
+                lum[:, :, :b_px].reshape(lum.shape[0], -1),
+                lum[:, :, -b_px:].reshape(lum.shape[0], -1),
+            ],
+            dim=1,
+        )
+        is_light_flags = (border_vals.mean(dim=1) >= 128.0).tolist()
 
-    final_bank = torch.empty_like(clean_bank)
+        embs = model(imgs.to(device, non_blocking=True)).cpu()
+        for emb, lbl, is_light in zip(embs, labels.tolist(), is_light_flags):
+            pol = 1 if is_light else 0
+            polar_sums[pol, lbl] += emb
+            polar_counts[pol, lbl] += 1.0
+            all_sums[lbl] += emb
+            all_counts[lbl] += 1.0
+
+    final_bank = torch.empty((len(catalog_ids), 2, dim), dtype=torch.float32)
     for idx in range(len(catalog_ids)):
-        has_thumb = float(clean_bank[idx].norm().item()) > 1e-6
-        has_crops = crop_counts[idx].item() > 0
-        if has_crops:
-            crop_mean = F.normalize(crop_sums[idx] / crop_counts[idx], p=2, dim=0)
-            if has_thumb:
-                blended = thumb_weight * clean_bank[idx] + (1.0 - thumb_weight) * crop_mean
+        has_fallback_clean = float(clean_bank[idx].norm().item()) > 1e-6
+        has_any_crops = all_counts[idx].item() > 0
+        overall_mean = (
+            F.normalize(all_sums[idx] / all_counts[idx], p=2, dim=0)
+            if has_any_crops
+            else None
+        )
+        for pol in (0, 1):
+            polar_clean = dark_bank[idx] if pol == 0 else light_bank[idx]
+            if float(polar_clean.norm().item()) > 1e-6:
+                clean_proto = F.normalize(polar_clean, p=2, dim=0)
+                has_clean = True
+            elif has_fallback_clean:
+                clean_proto = clean_bank[idx]
+                has_clean = True
             else:
-                blended = crop_mean
-            final_bank[idx] = F.normalize(blended, p=2, dim=0)
-        elif has_thumb:
-            final_bank[idx] = clean_bank[idx]
-        else:
-            final_bank[idx] = F.normalize(torch.randn(model.embedding_dim), p=2, dim=0)
+                clean_proto = clean_bank[idx]
+                has_clean = False
+
+            if polar_counts[pol, idx].item() > 0:
+                crop_proto = F.normalize(
+                    polar_sums[pol, idx] / polar_counts[pol, idx], p=2, dim=0
+                )
+            else:
+                crop_proto = overall_mean
+
+            if crop_proto is not None:
+                if has_clean:
+                    blended = thumb_weight * clean_proto + (1.0 - thumb_weight) * crop_proto
+                else:
+                    blended = crop_proto
+                final_bank[idx, pol] = F.normalize(blended, p=2, dim=0)
+            elif has_clean:
+                final_bank[idx, pol] = clean_proto
+            else:
+                final_bank[idx, pol] = F.normalize(torch.randn(dim), p=2, dim=0)
 
     return final_bank.numpy().astype(np.float16)
 
@@ -327,7 +374,14 @@ def evaluate_loader(
     device: torch.device,
 ) -> dict[str, float]:
     model.eval()
-    protos = prototypes.to(device)
+    protos = F.normalize(prototypes.to(device).float(), p=2, dim=-1)
+    if protos.ndim == 3:
+        n_cls, n_sub, d = protos.shape
+        protos_flat = protos.reshape(n_cls * n_sub, d)
+    else:
+        n_cls, n_sub = protos.shape[0], 1
+        protos_flat = protos
+
     top1 = 0
     top3 = 0
     mrr_sum = 0.0
@@ -338,8 +392,10 @@ def evaluate_loader(
         labels = labels.to(device, non_blocking=True)
         with autocast("cuda", enabled=(device.type == "cuda")):
             embs = model(imgs)
-            sims = embs @ protos.t()
-        top5 = sims.topk(k=min(5, protos.shape[0]), dim=-1).indices
+            sims = embs @ protos_flat.t()
+            if n_sub > 1:
+                sims = sims.view(embs.size(0), n_cls, n_sub).max(dim=-1).values
+        top5 = sims.topk(k=min(5, n_cls), dim=-1).indices
         for row_idx in range(labels.size(0)):
             gt = labels[row_idx].item()
             preds = top5[row_idx].tolist()
@@ -498,9 +554,7 @@ def train_embedder(
             loop.set_postfix(loss=f"{running_loss / steps:.4f}")
 
         with torch.no_grad():
-            eval_protos = F.normalize(
-                arcface.weight.mean(dim=1), p=2, dim=-1
-            )
+            eval_protos = F.normalize(arcface.weight, p=2, dim=-1)
         metrics = evaluate_loader(model, eval_protos, val_loader, device)
         print(
             f"Epoch {epoch + 1}: val_top1={metrics['top1']*100:.2f}%, "

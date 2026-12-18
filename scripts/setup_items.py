@@ -131,12 +131,12 @@ def download_thumbnails(items: list[dict]) -> None:
         requests_data = [
             {
                 "requestId": (
-                    f"{item['id']}::{item['type']}:420x420:webp:regular:::false:false"
+                    f"{item['id']}::{item['type']}:420x420:Png:regular:::false:false"
                 ),
                 "type": item["type"],
                 "targetId": item["id"],
                 "token": "",
-                "format": "webp",
+                "format": "Png",
                 "size": "420x420",
                 "version": "",
             }

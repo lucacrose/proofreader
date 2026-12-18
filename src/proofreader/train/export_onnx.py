@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import random
 import shutil
 import sys
 from typing import Any, Iterable, Optional
@@ -116,7 +117,7 @@ def export_detector_onnx(yolo_pt: Path, out_fp32: Path) -> Path:
             imgsz=DETECTOR_INPUT_SIZE[0],
             opset=17,
             simplify=True,
-            dynamic=False,
+            dynamic=True,
         )
     )
     shutil.copy2(exported, out_fp32)
@@ -339,13 +340,23 @@ def build_release_bundle(
     mean = proto_data["mean"].astype(np.float32)
     std = proto_data["std"].astype(np.float32)
 
-    calib_imgs = sorted(calib_images_dir.glob("*.*"))
-    calib_crops = []
-    for cls_sub in sorted(calib_crops_dir.iterdir()):
-        if cls_sub.is_dir():
-            first = next(cls_sub.glob("*.*"), None)
-            if first is not None:
-                calib_crops.append(first)
+    rng = random.Random(42)
+    image_exts = {".png", ".jpg", ".jpeg", ".webp"}
+    calib_imgs = sorted(
+        p for p in calib_images_dir.rglob("*.*") if p.is_file() and p.suffix.lower() in image_exts
+    )
+    rng.shuffle(calib_imgs)
+    calib_imgs = calib_imgs[:200]
+
+    class_dirs = [d for d in sorted(calib_crops_dir.iterdir()) if d.is_dir()]
+    rng.shuffle(class_dirs)
+    calib_crops: list[Path] = []
+    for cls_sub in class_dirs:
+        crop_files = sorted(
+            p for p in cls_sub.iterdir() if p.is_file() and p.suffix.lower() in image_exts
+        )
+        if crop_files:
+            calib_crops.append(rng.choice(crop_files))
         if len(calib_crops) >= 512:
             break
 
