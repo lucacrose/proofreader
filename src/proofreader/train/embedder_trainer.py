@@ -361,7 +361,7 @@ def build_prototype_bank(
             elif has_clean:
                 final_bank[idx, pol] = clean_proto
             else:
-                final_bank[idx, pol] = F.normalize(torch.randn(dim), p=2, dim=0)
+                final_bank[idx, pol] = torch.zeros(dim, dtype=torch.float32)
 
     return final_bank.numpy().astype(np.float16)
 

@@ -182,9 +182,13 @@ def calibrate_pipeline(
     detector = ONNXDetector(detector_onnx, backend)
     resolver = SpatialResolver()
     embedder = VisualEmbedder(embedder_onnx, prototypes_path, backend)
-    ocr = ONNXTextRecognizer(ocr_onnx, ocr_vocab, backend)
-
     item_db = json.loads(item_db_path.read_text(encoding="utf-8"))
+    ocr = ONNXTextRecognizer(
+        ocr_onnx,
+        ocr_vocab,
+        backend,
+        item_names=[str(item["name"]) for item in item_db],
+    )
     fusion = MultimodalFusion(item_db=item_db, id_to_index=embedder.id_to_index)
 
     records = [
@@ -313,12 +317,14 @@ def calibrate_pipeline(
             for idx in top_idx:
                 vis_map[int(embedder.item_ids[idx])] = (float(full_probs[idx]), float(full_cos[idx]))
 
-        ocr_map: dict[int, float] = {}
         ocr_conf = float(ocr_res.confidence) if ocr_res else 0.0
-        cleaned_ocr = utils.default_process(ocr_res.text) if (has_name and ocr_res is not None) else ""
-        if has_name and ocr_res is not None:
-            for cid, score in fusion.ocr_top_k(ocr_res.text, limit=CANDIDATE_POOL_K):
-                ocr_map[cid] = score
+        query_hyps = (
+            MultimodalFusion.prepare_ocr_queries(ocr_res.text, ocr_res.hypotheses)
+            if (has_name and ocr_res is not None)
+            else []
+        )
+        ocr_map = fusion.build_ocr_map(query_hyps, limit=CANDIDATE_POOL_K) if query_hyps else {}
+        parsed_hyps = [(*fusion._parse_ocr_query(qt), qp) for qt, qp in query_hyps] if query_hyps else []
 
         pool_ids = list(dict.fromkeys(list(vis_map.keys()) + list(ocr_map.keys())))
         if gt_id not in pool_ids or len(pool_ids) < 2:
@@ -337,10 +343,8 @@ def calibrate_pipeline(
                     v_cos = float(full_cos[b_idx])
 
             o_score = ocr_map.get(cid)
-            if o_score is None and has_name and cleaned_ocr:
-                cand_proc = fusion.proc_name_by_id.get(cid, "")
-                if cand_proc:
-                    o_score = float(fuzz.WRatio(cleaned_ocr, cand_proc)) / 100.0
+            if o_score is None and parsed_hyps:
+                o_score = fusion.score_candidate_ocr(cid, parsed_hyps)
 
             feats_rows.append(
                 MultimodalFusion.build_feature_vector(

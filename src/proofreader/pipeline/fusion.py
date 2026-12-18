@@ -96,11 +96,19 @@ class MultimodalFusion:
         }
         self.name_to_ids: dict[str, list[int]] = {}
         self.item_names: list[str] = []
+        self._norm_names: list[str] = []
+        self._trigram_index: dict[str, list[int]] = {}
         for item in item_db:
             name = str(item["name"])
             iid = int(item["id"])
+            idx = len(self.item_names)
             self.item_names.append(name)
+            norm = utils.default_process(name)
+            self._norm_names.append(norm)
             self.name_to_ids.setdefault(name.lower().strip(), []).append(iid)
+            padded = f"  {norm}  "
+            for gram in {padded[i : i + 3] for i in range(max(0, len(padded) - 2))}:
+                self._trigram_index.setdefault(gram, []).append(idx)
 
     def passes_fastpath(self, visual: Optional[VisualMatchResult]) -> bool:
         if visual is None or not visual.top_k_ids:
@@ -111,29 +119,120 @@ class MultimodalFusion:
             and visual.visual_margin >= self.config.fastpath_margin
         )
 
+    @staticmethod
+    def _parse_ocr_query(raw_text: str) -> tuple[str, bool]:
+        stripped = raw_text.rstrip()
+        is_truncated = stripped.endswith(("...", "..", "."))
+        base = stripped.rstrip(". ").strip() if is_truncated else stripped.strip()
+        cleaned = utils.default_process(base)
+        return cleaned, is_truncated
+
+    @staticmethod
+    def _score_ocr_against_name(cleaned_ocr: str, is_truncated: bool, cand_proc: str) -> float:
+        if not cleaned_ocr or not cand_proc:
+            return 0.0
+        if cleaned_ocr == cand_proc:
+            return 1.0
+        base = float(fuzz.WRatio(cleaned_ocr, cand_proc)) / 100.0
+        if is_truncated and len(cleaned_ocr) >= 4 and len(cand_proc) >= len(cleaned_ocr):
+            prefix_exact = float(fuzz.ratio(cleaned_ocr, cand_proc[: len(cleaned_ocr)])) / 100.0
+            window = cand_proc[: min(len(cand_proc), len(cleaned_ocr) + 2)]
+            prefix_sloppy = float(fuzz.partial_ratio(cleaned_ocr, window)) / 100.0
+            prefix_sim = max(prefix_exact, 0.96 * prefix_sloppy)
+            if prefix_sim >= 0.80:
+                base = max(base, 0.98 * prefix_sim)
+        return base
+
+    def _trigram_shortlist(self, cleaned_ocr: str, pre_k: int) -> list[str]:
+        if len(cleaned_ocr) < 3 or len(self.item_names) <= pre_k:
+            return self.item_names
+        padded = f"  {cleaned_ocr}  "
+        grams = {padded[i : i + 3] for i in range(max(0, len(padded) - 2))}
+        counts: dict[int, int] = {}
+        for g in grams:
+            for idx in self._trigram_index.get(g, ()):
+                counts[idx] = counts.get(idx, 0) + 1
+        if len(counts) < 8:
+            return self.item_names
+        ranked = sorted(counts.items(), key=lambda kv: kv[1], reverse=True)[:pre_k]
+        return [self.item_names[idx] for idx, _ in ranked]
+
     def ocr_top_k(self, raw_text: str, limit: int = CANDIDATE_POOL_K) -> list[tuple[int, float]]:
         cleaned = raw_text.strip()
         if len(cleaned) < 2 or not self.item_names:
             return []
 
+        cleaned_proc, is_truncated = self._parse_ocr_query(cleaned)
         scores_by_id: dict[int, float] = {}
-        direct_ids = self.name_to_ids.get(cleaned.lower(), [])
-        for iid in direct_ids:
+        direct_key = cleaned.rstrip(". ").strip().lower() if is_truncated else cleaned.lower()
+        for iid in self.name_to_ids.get(direct_key, []):
             scores_by_id[iid] = 1.0
 
+        pre_k = max(64, limit * 2)
+        shortlist = self._trigram_shortlist(cleaned_proc, pre_k=pre_k)
+        # Keep top limit with RapidFuzz on trigram shortlist (and apply prefix rescue on shortlist)
+        extract_limit = max(limit, min(len(shortlist), pre_k)) if is_truncated else limit
         matches = process.extract(
-            cleaned,
-            self.item_names,
+            cleaned_proc,
+            shortlist,
             processor=utils.default_process,
-            limit=limit,
+            limit=extract_limit,
         )
-        for name, score, _ in matches:
-            norm_score = float(score) / 100.0
+        for name, _score, _ in matches:
+            cand_proc = utils.default_process(name)
+            norm_score = self._score_ocr_against_name(cleaned_proc, is_truncated, cand_proc)
             for iid in self.name_to_ids.get(name.lower().strip(), []):
                 scores_by_id[iid] = max(scores_by_id.get(iid, 0.0), norm_score)
 
         ranked = sorted(scores_by_id.items(), key=lambda x: x[1], reverse=True)
         return ranked[:limit]
+
+    @staticmethod
+    def prepare_ocr_queries(
+        ocr_raw_text: Optional[str],
+        ocr_hypotheses: Optional[list[tuple[str, float]]] = None,
+    ) -> list[tuple[str, float]]:
+        query_hyps: list[tuple[str, float]] = []
+        seen_q: set[str] = set()
+        if ocr_raw_text and ocr_raw_text.strip():
+            qt = ocr_raw_text.strip()
+            query_hyps.append((qt, 1.0))
+            seen_q.add(qt.lower())
+        if ocr_hypotheses:
+            for ht, hp in ocr_hypotheses[:3]:
+                hts = ht.strip()
+                if hts and hts.lower() not in seen_q and float(hp) >= 0.25:
+                    seen_q.add(hts.lower())
+                    query_hyps.append((hts, float(min(1.0, hp))))
+        return query_hyps
+
+    def build_ocr_map(
+        self, query_hyps: list[tuple[str, float]], limit: int = CANDIDATE_POOL_K
+    ) -> dict[int, float]:
+        ocr_map: dict[int, float] = {}
+        for q_txt, q_prob in query_hyps:
+            hyp_scale = 0.75 + 0.25 * q_prob
+            for cid, score in self.ocr_top_k(q_txt, limit=limit):
+                scaled = float(score) * hyp_scale if q_prob < 0.999 else float(score)
+                ocr_map[cid] = max(ocr_map.get(cid, 0.0), scaled)
+        return ocr_map
+
+    def score_candidate_ocr(
+        self, cid: int, parsed_hyps: list[tuple[str, bool, float]]
+    ) -> Optional[float]:
+        if not parsed_hyps:
+            return None
+        cand_proc = self.proc_name_by_id.get(cid, "")
+        if not cand_proc:
+            return None
+        best_h = 0.0
+        for h_proc, h_trunc, h_prob in parsed_hyps:
+            sc = self._score_ocr_against_name(h_proc, h_trunc, cand_proc)
+            if h_prob < 0.999:
+                sc *= (0.75 + 0.25 * h_prob)
+            if sc > best_h:
+                best_h = sc
+        return best_h
 
     @staticmethod
     def build_feature_vector(
@@ -165,6 +264,7 @@ class MultimodalFusion:
         ocr_confidence: Optional[float],
         ocr_triggered: bool,
         top_k: int = 3,
+        ocr_hypotheses: Optional[list[tuple[str, float]]] = None,
     ) -> ItemPrediction:
         has_thumb = thumb_bbox is not None and visual is not None and len(visual.top_k_ids) > 0
         has_name = name_bbox is not None and bool(ocr_raw_text and ocr_raw_text.strip())
@@ -208,10 +308,12 @@ class MultimodalFusion:
             ):
                 vis_map[cid] = (float(prob), float(cos))
 
-        ocr_map: dict[int, float] = {}
-        if ocr_triggered and ocr_raw_text:
-            for cid, score in self.ocr_top_k(ocr_raw_text, limit=CANDIDATE_POOL_K):
-                ocr_map[cid] = score
+        query_hyps = self.prepare_ocr_queries(ocr_raw_text, ocr_hypotheses)
+        ocr_map = (
+            self.build_ocr_map(query_hyps, limit=CANDIDATE_POOL_K)
+            if (ocr_triggered and query_hyps)
+            else {}
+        )
 
         pool_ids = list(dict.fromkeys(list(vis_map.keys()) + list(ocr_map.keys())))
         if not pool_ids:
@@ -229,7 +331,10 @@ class MultimodalFusion:
             )
 
         p_ocr = float(ocr_confidence) if ocr_confidence is not None else 0.0
-        cleaned_ocr = utils.default_process(ocr_raw_text) if (has_name and ocr_raw_text) else ""
+        parsed_hyps = [
+            (*self._parse_ocr_query(qt), qp)
+            for qt, qp in query_hyps
+        ] if has_name else []
         w = np.asarray(self.config.weights[:3], dtype=np.float64)
         b = float(self.config.bias)
 
@@ -249,10 +354,8 @@ class MultimodalFusion:
                     v_cos = float(visual.full_cosines[bank_idx])
 
             o_score = ocr_map.get(cid)
-            if o_score is None and has_name and cleaned_ocr:
-                cand_proc = self.proc_name_by_id.get(cid, "")
-                if cand_proc:
-                    o_score = float(fuzz.WRatio(cleaned_ocr, cand_proc)) / 100.0
+            if o_score is None and parsed_hyps:
+                o_score = self.score_candidate_ocr(cid, parsed_hyps)
 
             if v_cos is not None:
                 max_cos = max(max_cos, v_cos)

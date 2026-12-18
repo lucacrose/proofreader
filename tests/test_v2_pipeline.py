@@ -751,6 +751,79 @@ class TestSubcenterEmbedderAndBatchEngine(unittest.TestCase):
         self.assertEqual(dims, ["batch", 64, 64, 3])
         onnx.checker.check_model(folded)
 
+    def test_robux_grammar_beam_search_and_topk(self):
+        rec = ONNXTextRecognizer.__new__(ONNXTextRecognizer)
+        rec.vocab = ["<blank>", "0", "1", "2", "3", "5", "7", ","]
+        rec.robux_allowed_mask = np.array([True] * len(rec.vocab))
+        rec.use_beam_search = True
+
+        # Ambiguous Robux sequence "1,370" vs missing '7' ("1,30" invalid grammar -> must find '7'!)
+        # Timesteps: '1', ',', '3', ('7' vs <blank> slightly higher), '0'
+        probs = np.array(
+            [
+                [0.02, 0.01, 0.90, 0.02, 0.01, 0.01, 0.01, 0.02],  # '1'
+                [0.02, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.92],  # ','
+                [0.02, 0.01, 0.01, 0.01, 0.90, 0.01, 0.02, 0.02],  # '3'
+                [0.45, 0.01, 0.01, 0.01, 0.01, 0.15, 0.35, 0.01],  # <blank>=0.45 beats '7'=0.35 on greedy!
+                [0.02, 0.90, 0.01, 0.01, 0.01, 0.01, 0.02, 0.02],  # '0'
+            ],
+            dtype=np.float32,
+        )
+        res = rec._decode_ctc(probs, masked_robux=True)
+        # Grammar rejects "1,30" (2 digits after comma) and rescues "1,370" + top-k "1,350"
+        self.assertEqual(res.text, "1,370")
+        self.assertGreaterEqual(len(res.hypotheses), 2)
+        self.assertEqual(res.hypotheses[1][0], "1,350")
+
+        # Reject invalid leading comma / short comma group (",250" -> "250")
+        bad_comma = np.array(
+            [
+                [0.25, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.69],  # ',' at start (invalid)
+                [0.02, 0.01, 0.01, 0.90, 0.02, 0.01, 0.01, 0.02],  # '2'
+                [0.02, 0.01, 0.01, 0.01, 0.01, 0.92, 0.01, 0.02],  # '5'
+                [0.02, 0.90, 0.01, 0.01, 0.01, 0.01, 0.02, 0.02],  # '0'
+            ],
+            dtype=np.float32,
+        )
+        clean_res = rec._decode_ctc(bad_comma, masked_robux=True)
+        self.assertEqual(clean_res.text, "250")
+
+    def test_catalog_trie_ctc_beam_search(self):
+        rec = ONNXTextRecognizer.__new__(ONNXTextRecognizer)
+        rec.vocab = ["<blank>", "D", "o", "a", "m", "i", "n", "C", "r", "w", "x", " "]
+        rec.use_beam_search = True
+        rec.set_item_names(["Domino Crown", "Valkyrie Helm"])
+
+        # Ambiguous second letter ('a'=0.48 vs 'o'=0.47): greedy reads "Damino Crown", Trie rescues "Domino Crown"
+        seq = ["D", ("a", 0.48, "o", 0.47), "m", "i", "n", "o", " ", "C", "r", "o", "w", "n"]
+        probs = np.full((len(seq), len(rec.vocab)), 1e-4, dtype=np.float32)
+        for t, item in enumerate(seq):
+            if isinstance(item, tuple):
+                c1, p1, c2, p2 = item
+                probs[t, rec.vocab.index(c1)] = p1
+                probs[t, rec.vocab.index(c2)] = p2
+                probs[t, 0] = max(1e-4, 1.0 - p1 - p2 - 0.01)
+            else:
+                probs[t, rec.vocab.index(item)] = 0.95
+                probs[t, 0] = 0.04
+        res = rec._decode_ctc(probs, masked_robux=False)
+        self.assertEqual(res.text, "Domino Crown")
+        self.assertTrue(any(h[0] == "Domino Crown" for h in res.hypotheses))
+
+    def test_trigram_prefilter_and_truncation_prefix_score(self):
+        db = [{"id": 1000 + i, "name": f"Catalog Item Number {i}"} for i in range(150)]
+        db.append({"id": 9999, "name": "Gucci Saint Francis Cloak x Achille Lauro (3.0)"})
+        fusion = MultimodalFusion(
+            item_db=db,
+            id_to_index={row["id"]: idx for idx, row in enumerate(db)},
+            config=FusionConfig(),
+        )
+        # Trigram pre-filter + truncation-aware prefix scoring must retrieve full item near 1.0
+        matches = fusion.ocr_top_k("Gucci Saint Francis Cloa...", limit=5)
+        self.assertGreater(len(matches), 0)
+        self.assertEqual(matches[0][0], 9999)
+        self.assertGreaterEqual(matches[0][1], 0.92)
+
 
 if __name__ == "__main__":
     unittest.main()

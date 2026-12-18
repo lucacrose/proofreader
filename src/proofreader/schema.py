@@ -76,6 +76,7 @@ class RobuxPrediction:
     line_bbox: tuple[int, int, int, int]
     value_bbox: tuple[int, int, int, int]
     det_confidence: float
+    top_k: list[tuple[int, float]] = field(default_factory=list)
 
 
 @dataclass

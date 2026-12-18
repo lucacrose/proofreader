@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from pathlib import Path
-from typing import Optional
+from typing import Iterable, Optional
+import unicodedata
 
 import cv2
 import numpy as np
@@ -17,6 +18,86 @@ class OCRTextResult:
     text: str
     confidence: float
     char_confidences: list[float]
+    hypotheses: list[tuple[str, float]] = field(default_factory=list)
+
+
+def _logaddexp(a: float, b: float) -> float:
+    if a <= -1e20:
+        return b
+    if b <= -1e20:
+        return a
+    if a < b:
+        a, b = b, a
+    return a + math.log1p(math.exp(b - a))
+
+
+class _CatalogTrie:
+    """Case-insensitive prefix trie over Roblox item names and word-boundary suffixes."""
+
+    def __init__(self, item_names: Iterable[str], vocab: list[str]):
+        self.children: list[dict[str, int]] = [{}]
+        self.depths: list[int] = [0]
+        self.terminal: list[bool] = [False]
+        self.exact_lower: set[str] = set()
+
+        # Map each lowercase char to exact vocab token indices present in the STR model
+        self.char_to_tids: dict[str, list[int]] = {}
+        self.dot_tids: list[int] = []
+        for tid in range(1, len(vocab)):
+            ch = vocab[tid]
+            if not ch:
+                continue
+            self.char_to_tids.setdefault(ch.lower(), []).append(tid)
+            if ch == ".":
+                self.dot_tids.append(tid)
+
+        inserted = 0
+        for raw_name in item_names:
+            ascii_norm = (
+                unicodedata.normalize("NFKD", str(raw_name))
+                .encode("ascii", "ignore")
+                .decode("ascii")
+            )
+            clean = " ".join(ascii_norm.strip().split())
+            if not clean:
+                continue
+            self.exact_lower.add(clean.lower())
+            # Insert full name AND each word-boundary suffix so wrapped line 2 decodes cleanly
+            starts = [0]
+            for idx in range(1, len(clean)):
+                if clean[idx - 1] in " -:/(":
+                    starts.append(idx)
+            for s in starts:
+                sub = clean[s:].strip()
+                if sub and all(ch.lower() in self.char_to_tids for ch in sub):
+                    self._insert(sub.lower())
+                    inserted += 1
+        self.size = inserted
+
+    def _insert(self, text: str) -> None:
+        node = 0
+        for ch in text:
+            nxt = self.children[node].get(ch)
+            if nxt is None:
+                nxt = len(self.children)
+                self.children[node][ch] = nxt
+                self.children.append({})
+                self.depths.append(self.depths[node] + 1)
+                self.terminal.append(False)
+            node = nxt
+        self.terminal[node] = True
+
+    def next_transitions(self, node: int, dot_count: int) -> list[tuple[int, int, int]]:
+        """Yield (tid, next_node, next_dot_count) transitions valid from (node, dot_count)."""
+        out: list[tuple[int, int, int]] = []
+        if dot_count == 0:
+            for ch, nxt_node in self.children[node].items():
+                for tid in self.char_to_tids.get(ch, ()):
+                    out.append((tid, nxt_node, 0))
+        if self.depths[node] >= 4 and dot_count < 3 and self.dot_tids:
+            for tid in self.dot_tids:
+                out.append((tid, node, dot_count + 1))
+        return out
 
 
 def _load_vocab(vocab_path: Path, vocab_dim: Optional[int] = None) -> list[str]:
@@ -100,6 +181,7 @@ class ONNXTextRecognizer:
         width_bucket_step: int = 32,
         input_name: str = "x",
         input_layout: Optional[str] = None,
+        item_names: Optional[Iterable[str]] = None,
     ):
         self.session, self.provider = backend.create_session(
             model_path,
@@ -136,6 +218,20 @@ class ONNXTextRecognizer:
         for idx, ch in enumerate(self.vocab):
             if idx < vocab_dim and ch in "0123456789,":
                 self.robux_allowed_mask[idx] = True
+
+        self._robux_digit_tids: list[tuple[int, str]] = [
+            (idx, self.vocab[idx])
+            for idx in range(1, vocab_dim)
+            if self.vocab[idx] in "0123456789,"
+        ]
+        self.use_beam_search = True
+        self._trie: Optional[_CatalogTrie] = None
+        if item_names is not None:
+            self.set_item_names(item_names)
+
+    def set_item_names(self, item_names: Iterable[str]) -> None:
+        """Build catalog prefix trie dynamically for constrained CTC beam search."""
+        self._trie = _CatalogTrie(item_names, self.vocab)
 
     def _prepare_strip(self, strip_bgr: np.ndarray) -> np.ndarray:
         h, w = strip_bgr.shape[:2]
@@ -187,8 +283,11 @@ class ONNXTextRecognizer:
                 for _, img in sub_bucket:
                     pad_r = bucket_w - img.shape[1]
                     if pad_r > 0:
-                        edge_strip = img[:, -min(2, img.shape[1]) :, :]
-                        pad_color = tuple(int(v) for v in np.median(edge_strip.reshape(-1, 3), axis=0))
+                        edge_rows = min(2, img.shape[0])
+                        border_band = np.concatenate(
+                            [img[:edge_rows, :, :], img[-edge_rows:, :, :]], axis=0
+                        )
+                        pad_color = tuple(int(v) for v in np.median(border_band.reshape(-1, 3), axis=0))
                         img = cv2.copyMakeBorder(
                             img, 0, 0, 0, pad_r, cv2.BORDER_CONSTANT, value=pad_color
                         )
@@ -219,11 +318,349 @@ class ONNXTextRecognizer:
 
         return [arr for arr in raw_outputs if arr is not None]
 
+    @staticmethod
+    def _robux_dfa_step(state: tuple[str, int], ch: str) -> Optional[tuple[tuple[str, int], float]]:
+        """Validate Roblox Robux grammar ^(0|[1-9]\\d{0,2}(,\\d{3})*)$ with low uncomma fallback."""
+        phase, cnt = state
+        if phase == "INIT":
+            if ch == "0":
+                return ("ZERO", 0), 0.0
+            if "1" <= ch <= "9":
+                return ("HEAD", 1), 0.0
+            return None
+        if phase == "ZERO":
+            # Guard against border icon leading '0' (e.g., '093' -> 93) while still forbidding '000'
+            if "1" <= ch <= "9":
+                return ("HEAD", 1), -1.0
+            return None
+        if phase == "HEAD":
+            if ch == ",":
+                return ("GROUP", 0), 0.0
+            if "0" <= ch <= "9":
+                if cnt < 3:
+                    return ("HEAD", cnt + 1), 0.0
+                # Allow uncomma'd 4+ digits cleanly (thin commas often vanish on low-res crops)
+                return ("NOCOMMA", 0), 0.0
+            return None
+        if phase == "NOCOMMA":
+            if "0" <= ch <= "9":
+                return ("NOCOMMA", 0), 0.0
+            return None
+        if phase == "GROUP":
+            if cnt < 3 and "0" <= ch <= "9":
+                return ("GROUP", cnt + 1), 0.0
+            if cnt == 3 and ch == ",":
+                return ("GROUP", 0), 0.0
+            return None
+        return None
+
+    def _beam_search_robux(
+        self, raw_probs: np.ndarray, beam_width: int = 8
+    ) -> list[tuple[str, float, list[float]]]:
+        t_len, vocab_dim = raw_probs.shape
+        if t_len == 0:
+            return []
+        log_probs = np.log(np.maximum(raw_probs, 1e-12))
+        neg_inf = -1e25
+
+        digit_tids = getattr(self, "_robux_digit_tids", None)
+        if digit_tids is None:
+            digit_tids = [
+                (idx, self.vocab[idx])
+                for idx in range(1, vocab_dim)
+                if self.vocab[idx] in "0123456789,"
+            ]
+        digit_tids = [(tid, ch) for tid, ch in digit_tids if tid < vocab_dim]
+
+        # Key: (text, state) -> [p_b, p_nb, char_confs, best_prob_src]
+        beams: dict[tuple[str, tuple[str, int]], tuple[float, float, list[float]]] = {
+            ("", ("INIT", 0)): (0.0, neg_inf, [])
+        }
+
+        for t in range(t_len):
+            row_p = raw_probs[t]
+            row_lp = log_probs[t]
+            log_blank = float(row_lp[0])
+            active_toks = [(tid, ch) for tid, ch in digit_tids if row_p[tid] >= 1e-4]
+            if not active_toks and digit_tids:
+                best_tid, best_ch = max(digit_tids, key=lambda pair: float(row_p[pair[0]]))
+                if row_p[best_tid] >= 1e-6:
+                    active_toks = [(best_tid, best_ch)]
+
+            next_beams: dict[tuple[str, tuple[str, int]], tuple[float, float, list[float]]] = {}
+
+            def _upd(
+                k: tuple[str, tuple[str, int]],
+                dp_b: float,
+                dp_nb: float,
+                confs: list[float],
+            ) -> None:
+                cur = next_beams.get(k)
+                if cur is None:
+                    next_beams[k] = (dp_b, dp_nb, confs)
+                    return
+                cb, cnb, cconfs = cur
+                nb = _logaddexp(cb, dp_b)
+                nnb = _logaddexp(cnb, dp_nb)
+                chosen = confs if _logaddexp(dp_b, dp_nb) > _logaddexp(cb, cnb) else cconfs
+                next_beams[k] = (nb, nnb, chosen)
+
+            for (text, state), (p_b, p_nb, confs) in beams.items():
+                p_tot = _logaddexp(p_b, p_nb)
+                _upd((text, state), p_tot + log_blank, neg_inf, confs)
+                last_ch = text[-1] if text else ""
+
+                for tid, ch in active_toks:
+                    tok_lp = float(row_lp[tid])
+                    tok_p = float(row_p[tid])
+                    if text and ch == last_ch:
+                        # Non-blank repeats collapse into current suffix cleanly
+                        new_confs = list(confs)
+                        if new_confs and tok_p > new_confs[-1]:
+                            new_confs[-1] = tok_p
+                        _upd((text, state), neg_inf, p_nb + tok_lp, new_confs)
+                        if p_b > -1e15:
+                            step = self._robux_dfa_step(state, ch)
+                            if step is not None:
+                                nxt_state, penalty = step
+                                _upd(
+                                    (text + ch, nxt_state),
+                                    neg_inf,
+                                    p_b + tok_lp + penalty,
+                                    confs + [tok_p],
+                                )
+                    else:
+                        step = self._robux_dfa_step(state, ch)
+                        if step is not None:
+                            nxt_state, penalty = step
+                            _upd(
+                                (text + ch, nxt_state),
+                                neg_inf,
+                                p_tot + tok_lp + penalty,
+                                confs + [tok_p],
+                            )
+
+            ranked = sorted(
+                next_beams.items(),
+                key=lambda kv: _logaddexp(kv[1][0], kv[1][1]),
+                reverse=True,
+            )[:beam_width]
+            beams = dict(ranked)
+
+        completed: list[tuple[float, str, list[float]]] = []
+        fallback: list[tuple[float, str, list[float]]] = []
+        empty_score = -1e25
+        for (text, (phase, cnt)), (p_b, p_nb, confs) in beams.items():
+            score = _logaddexp(p_b, p_nb)
+            if not text:
+                empty_score = max(empty_score, score)
+                continue
+            is_valid = phase in ("ZERO", "HEAD", "NOCOMMA") or (phase == "GROUP" and cnt == 3)
+            if is_valid:
+                completed.append((score, text, confs))
+            else:
+                fallback.append((score, text, confs))
+
+        pool = completed if completed else fallback
+        if not pool:
+            return []
+        pool.sort(key=lambda x: x[0], reverse=True)
+        top_score = pool[0][0]
+        # Never emit ultra-low-confidence noise when all-blank hypothesis wins cleanly
+        if empty_score > top_score + 1.5 and self._geom_confidence(pool[0][2]) < 0.08:
+            return []
+        return [
+            (txt, float(math.exp(max(-30.0, sc - top_score))), confs)
+            for sc, txt, confs in pool[:3]
+        ]
+
+    def _beam_search_text(
+        self,
+        raw_probs: np.ndarray,
+        *,
+        trie: Optional[_CatalogTrie] = None,
+        beam_width: int = 10,
+    ) -> list[tuple[float, str, list[float]]]:
+        t_len, vocab_dim = raw_probs.shape
+        if t_len == 0:
+            return []
+        log_probs = np.log(np.maximum(raw_probs, 1e-12))
+        neg_inf = -1e25
+
+        if trie is None:
+            # Key: text -> (p_b, p_nb, confs)
+            beams_u: dict[str, tuple[float, float, list[float]]] = {"": (0.0, neg_inf, [])}
+            for t in range(t_len):
+                row_p = raw_probs[t]
+                row_lp = log_probs[t]
+                log_blank = float(row_lp[0])
+                cand_tids = [
+                    int(idx)
+                    for idx in np.argsort(-row_p[1:vocab_dim])[:8] + 1
+                    if row_p[int(idx)] >= 1e-4
+                ]
+                next_u: dict[str, tuple[float, float, list[float]]] = {}
+
+                def _upd_u(k: str, dp_b: float, dp_nb: float, confs: list[float]) -> None:
+                    cur = next_u.get(k)
+                    if cur is None:
+                        next_u[k] = (dp_b, dp_nb, confs)
+                        return
+                    cb, cnb, cconfs = cur
+                    next_u[k] = (
+                        _logaddexp(cb, dp_b),
+                        _logaddexp(cnb, dp_nb),
+                        confs if _logaddexp(dp_b, dp_nb) > _logaddexp(cb, cnb) else cconfs,
+                    )
+
+                for text, (p_b, p_nb, confs) in beams_u.items():
+                    p_tot = _logaddexp(p_b, p_nb)
+                    _upd_u(text, p_tot + log_blank, neg_inf, confs)
+                    last_ch = text[-1] if text else ""
+                    for tid in cand_tids:
+                        if tid >= len(self.vocab):
+                            continue
+                        ch = self.vocab[tid]
+                        tok_lp = float(row_lp[tid])
+                        tok_p = float(row_p[tid])
+                        if text and ch == last_ch:
+                            new_confs = list(confs)
+                            if new_confs and tok_p > new_confs[-1]:
+                                new_confs[-1] = tok_p
+                            _upd_u(text, neg_inf, p_nb + tok_lp, new_confs)
+                            if p_b > -1e15:
+                                _upd_u(text + ch, neg_inf, p_b + tok_lp, confs + [tok_p])
+                        else:
+                            _upd_u(text + ch, neg_inf, p_tot + tok_lp, confs + [tok_p])
+
+                beams_u = dict(
+                    sorted(
+                        next_u.items(),
+                        key=lambda kv: _logaddexp(kv[1][0], kv[1][1]),
+                        reverse=True,
+                    )[:beam_width]
+                )
+
+            out_u: list[tuple[float, str, list[float]]] = []
+            seen_u: set[str] = set()
+            for text, (p_b, p_nb, confs) in beams_u.items():
+                cleaned = text.strip()
+                if not cleaned or cleaned in seen_u:
+                    continue
+                seen_u.add(cleaned)
+                out_u.append((_logaddexp(p_b, p_nb), cleaned, confs))
+            out_u.sort(key=lambda x: x[0], reverse=True)
+            return out_u
+
+        # Catalog Trie constrained beam search: key (text, node, dot_count)
+        beams_t: dict[tuple[str, int, int], tuple[float, float, list[float]]] = {
+            ("", 0, 0): (0.0, neg_inf, [])
+        }
+        space_tids = [tid for tid in trie.char_to_tids.get(" ", ()) if tid < vocab_dim]
+        for t in range(t_len):
+            row_p = raw_probs[t]
+            row_lp = log_probs[t]
+            log_blank = float(row_lp[0])
+            # Skip non-blank transitions completely on near-100% blank frames
+            best_nb_prob = float(np.max(row_p[1:vocab_dim])) if vocab_dim > 1 else 0.0
+            next_t: dict[tuple[str, int, int], tuple[float, float, list[float]]] = {}
+
+            def _upd_t(k: tuple[str, int, int], dp_b: float, dp_nb: float, confs: list[float]) -> None:
+                cur = next_t.get(k)
+                if cur is None:
+                    next_t[k] = (dp_b, dp_nb, confs)
+                    return
+                cb, cnb, cconfs = cur
+                next_t[k] = (
+                    _logaddexp(cb, dp_b),
+                    _logaddexp(cnb, dp_nb),
+                    confs if _logaddexp(dp_b, dp_nb) > _logaddexp(cb, cnb) else cconfs,
+                )
+
+            for (text, node, dots), (p_b, p_nb, confs) in beams_t.items():
+                p_tot = _logaddexp(p_b, p_nb)
+                _upd_t((text, node, dots), p_tot + log_blank, neg_inf, confs)
+                if best_nb_prob < 5e-4:
+                    continue
+
+                if text == "" and node == 0:
+                    for stid in space_tids:
+                        if row_p[stid] >= 1e-4:
+                            _upd_t(("", 0, 0), neg_inf, p_tot + float(row_lp[stid]), confs)
+
+                transitions = trie.next_transitions(node, dots)
+                if not transitions:
+                    continue
+                valid = [tr for tr in transitions if tr[0] < vocab_dim and row_p[tr[0]] >= 1e-4]
+                if not valid and float(row_p[0]) < 0.90:
+                    valid = sorted(
+                        (tr for tr in transitions if tr[0] < vocab_dim),
+                        key=lambda tr: float(row_p[tr[0]]),
+                        reverse=True,
+                    )[:4]
+
+                last_ch = text[-1] if text else ""
+                for tid, nxt_node, nxt_dots in valid:
+                    ch = self.vocab[tid]
+                    tok_lp = float(row_lp[tid])
+                    tok_p = float(row_p[tid])
+                    if text and ch == last_ch:
+                        new_confs = list(confs)
+                        if new_confs and tok_p > new_confs[-1]:
+                            new_confs[-1] = tok_p
+                        _upd_t((text, node, dots), neg_inf, p_nb + tok_lp, new_confs)
+                        if p_b > -1e15:
+                            _upd_t(
+                                (text + ch, nxt_node, nxt_dots),
+                                neg_inf,
+                                p_b + tok_lp,
+                                confs + [tok_p],
+                            )
+                    else:
+                        _upd_t(
+                            (text + ch, nxt_node, nxt_dots),
+                            neg_inf,
+                            p_tot + tok_lp,
+                            confs + [tok_p],
+                        )
+
+            beams_t = dict(
+                sorted(
+                    next_t.items(),
+                    key=lambda kv: _logaddexp(kv[1][0], kv[1][1]),
+                    reverse=True,
+                )[:beam_width]
+            )
+
+        out_t: list[tuple[float, str, list[float]]] = []
+        best_by_lower: dict[str, tuple[float, str, list[float]]] = {}
+        for (text, node, dots), (p_b, p_nb, confs) in beams_t.items():
+            cleaned = text.strip()
+            if not cleaned:
+                continue
+            sc = _logaddexp(p_b, p_nb)
+            if trie.terminal[node]:
+                sc += 0.25
+            key_l = cleaned.lower()
+            prev = best_by_lower.get(key_l)
+            if prev is None or sc > prev[0]:
+                best_by_lower[key_l] = (sc, cleaned, confs)
+        out_t = sorted(best_by_lower.values(), key=lambda x: x[0], reverse=True)
+        return out_t
+
+    @staticmethod
+    def _geom_confidence(char_confs: list[float]) -> float:
+        if not char_confs:
+            return 0.0
+        log_sum = sum(math.log(max(c, 1e-8)) for c in char_confs)
+        return float(math.exp(log_sum / len(char_confs)))
+
     def _decode_ctc(
         self,
         timestep_scores: np.ndarray,
         *,
         masked_robux: bool = False,
+        use_beam: Optional[bool] = None,
     ) -> OCRTextResult:
         # Handle either probability outputs (rows sum ~1) or raw logits
         row_sum = float(np.sum(timestep_scores[0])) if len(timestep_scores) > 0 else 1.0
@@ -231,6 +668,97 @@ class ONNXTextRecognizer:
             raw_probs = _softmax(timestep_scores)
         else:
             raw_probs = timestep_scores
+
+        beam_enabled = bool(getattr(self, "use_beam_search", False)) if use_beam is None else bool(use_beam)
+
+        if masked_robux and beam_enabled:
+            robux_cands = self._beam_search_robux(raw_probs, beam_width=8)
+            if robux_cands:
+                best_txt, _, best_confs = robux_cands[0]
+                return OCRTextResult(
+                    text=best_txt,
+                    confidence=self._geom_confidence(best_confs),
+                    char_confidences=best_confs,
+                    hypotheses=[(t, p) for t, p, _ in robux_cands],
+                )
+
+        trie = getattr(self, "_trie", None)
+        if not masked_robux and beam_enabled:
+            # Fast greedy decode + exact path log-prob
+            pred_ids = np.argmax(raw_probs, axis=-1)
+            prev = 0
+            g_chars: list[str] = []
+            g_confs: list[float] = []
+            g_log_prob = 0.0
+            for t, tid_raw in enumerate(pred_ids):
+                tid = int(tid_raw)
+                g_log_prob += math.log(max(float(raw_probs[t, tid]), 1e-12))
+                if tid != 0 and tid != prev and tid < len(self.vocab):
+                    g_chars.append(self.vocab[tid])
+                    g_confs.append(float(raw_probs[t, tid]))
+                prev = tid
+            g_text = "".join(g_chars).strip()
+            g_geom = self._geom_confidence(g_confs)
+
+            # Fastpath exact catalog matches or uniformly crisp greedy outputs
+            in_exact = trie is not None and g_text.lower() in trie.exact_lower
+            min_char_conf = min(g_confs) if g_confs else 0.0
+            if len(g_text) >= 4 and (in_exact or (g_geom >= 0.90 and min_char_conf >= 0.80)):
+                return OCRTextResult(
+                    text=g_text,
+                    confidence=g_geom,
+                    char_confidences=g_confs,
+                    hypotheses=[(g_text, 1.0)],
+                )
+
+            trie_cands = (
+                self._beam_search_text(raw_probs, trie=trie, beam_width=8)
+                if trie is not None
+                else []
+            )
+
+            if g_text:
+                best_txt = g_text
+                best_confs = g_confs
+                # Promote Trie decode ONLY when likelihood is nearly identical (>= exp(-0.6))
+                if trie_cands:
+                    trie_sc, trie_txt, trie_confs = trie_cands[0]
+                    if (
+                        trie_sc >= g_log_prob - 0.6
+                        and len(trie_txt) >= max(3, int(0.85 * len(g_text)))
+                        and not (g_text.endswith(".") and not trie_txt.endswith("."))
+                    ):
+                        best_txt = trie_txt
+                        best_confs = trie_confs
+
+                hyps: list[tuple[str, float]] = [(best_txt, 1.0)]
+                seen_l = {best_txt.lower()}
+                top_ref = max(g_log_prob, trie_cands[0][0] if trie_cands else g_log_prob)
+                cand_pool = ([(-0.05, g_text, g_confs)] if g_text.lower() not in seen_l else []) + trie_cands[:3]
+                for sc, txt, _ in cand_pool:
+                    k = txt.lower()
+                    if k in seen_l or len(txt) < 3:
+                        continue
+                    rel = 0.95 if sc == -0.05 else float(math.exp(max(-12.0, min(0.0, sc - top_ref))))
+                    if rel >= 0.25:
+                        seen_l.add(k)
+                        hyps.append((txt, rel))
+                    if len(hyps) >= 3:
+                        break
+                return OCRTextResult(
+                    text=best_txt,
+                    confidence=self._geom_confidence(best_confs),
+                    char_confidences=best_confs,
+                    hypotheses=hyps,
+                )
+            elif trie_cands:
+                top_sc, best_txt, best_confs = trie_cands[0]
+                return OCRTextResult(
+                    text=best_txt,
+                    confidence=self._geom_confidence(best_confs),
+                    char_confidences=best_confs,
+                    hypotheses=[(t, float(math.exp(max(-12.0, sc - top_sc)))) for sc, t, _ in trie_cands[:3]],
+                )
 
         if masked_robux:
             vocab_dim = raw_probs.shape[-1]
@@ -251,14 +779,13 @@ class ONNXTextRecognizer:
             prev = tid
 
         text = "".join(chars).strip()
-        if char_confs:
-            # Geometric mean of decoded character probabilities
-            log_sum = sum(math.log(max(c, 1e-8)) for c in char_confs)
-            geom_conf = float(math.exp(log_sum / len(char_confs)))
-        else:
-            geom_conf = 0.0
-
-        return OCRTextResult(text=text, confidence=geom_conf, char_confidences=char_confs)
+        geom_conf = self._geom_confidence(char_confs)
+        return OCRTextResult(
+            text=text,
+            confidence=geom_conf,
+            char_confidences=char_confs,
+            hypotheses=[(text, 1.0)] if text else [],
+        )
 
     def recognize_batch(
         self,
@@ -299,14 +826,38 @@ class ONNXTextRecognizer:
                 item_results.append(OCRTextResult("", 0.0, []))
                 continue
             line_res = [self._decode_ctc(raw_preds[idx], masked_robux=False) for idx in range(start, end)]
+            if len(line_res) == 1:
+                item_results.append(line_res[0])
+                continue
             texts = [r.text for r in line_res if r.text]
             joined = " ".join(texts).strip()
             all_confs = [c for r in line_res for c in r.char_confidences]
-            if all_confs:
-                geom = float(math.exp(sum(math.log(max(c, 1e-8)) for c in all_confs) / len(all_confs)))
-            else:
-                geom = 0.0
-            item_results.append(OCRTextResult(text=joined, confidence=geom, char_confidences=all_confs))
+            geom = self._geom_confidence(all_confs)
+            # Combine top-2 beams across wrapped lines cleanly
+            combined_hyps: list[tuple[str, float]] = [(joined, 1.0)] if joined else []
+            seen_h: set[str] = {joined.lower()} if joined else set()
+            if len(line_res) == 2:
+                h1 = line_res[0].hypotheses[:2] or ([(line_res[0].text, 1.0)] if line_res[0].text else [])
+                h2 = line_res[1].hypotheses[:2] or ([(line_res[1].text, 1.0)] if line_res[1].text else [])
+                pairs = [
+                    (f"{t1} {t2}".strip(), float(p1 * p2))
+                    for t1, p1 in h1
+                    for t2, p2 in h2
+                    if f"{t1} {t2}".strip()
+                ]
+                pairs.sort(key=lambda x: x[1], reverse=True)
+                for txt_p, pr in pairs:
+                    if txt_p.lower() not in seen_h:
+                        seen_h.add(txt_p.lower())
+                        combined_hyps.append((txt_p, pr))
+            item_results.append(
+                OCRTextResult(
+                    text=joined,
+                    confidence=geom,
+                    char_confidences=all_confs,
+                    hypotheses=combined_hyps[:3],
+                )
+            )
 
         robux_results: list[OCRTextResult] = []
         for idx in robux_indices:

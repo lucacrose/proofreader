@@ -185,6 +185,9 @@ class TradeEngine:
                             ),
                         )
 
+        if hasattr(self.ocr, "set_item_names"):
+            self.ocr.set_item_names([str(item["name"]) for item in self.item_db])
+
         fusion_cfg = FusionConfig.from_json(self.assets.fusion_config_path)
         self.fusion = MultimodalFusion(
             item_db=self.item_db,
@@ -266,6 +269,28 @@ class TradeEngine:
         crop = image[y1:y2, x1:x2]
         return crop if crop.size > 0 else None
 
+    @staticmethod
+    def _crop_robux_value(image: np.ndarray, rbox: ResolvedRobuxBox) -> Optional[np.ndarray]:
+        """Extract Robux value crop with context padding that preserves rightmost/leftmost digits."""
+        if rbox.value is None:
+            return None
+        h, w = image.shape[:2]
+        vx1, vy1, vx2, vy2 = rbox.value.bbox_xyxy
+        lx1, ly1, lx2, ly2 = rbox.line.bbox_xyxy
+        bw = max(1, vx2 - vx1)
+        bh = max(1, vy2 - vy1)
+        px_left = max(3, int(round(0.06 * bw)))
+        px_right = max(3, int(round(0.08 * bw)))
+        py = max(2, int(round(0.08 * bh)))
+        x1 = max(0, max(min(vx1, lx1), vx1 - px_left))
+        y1 = max(0, max(min(vy1, ly1), vy1 - py))
+        x2 = min(w, max(vx2, min(lx2, vx2 + px_right)))
+        y2 = min(h, max(vy2, min(ly2, vy2 + py)))
+        if x2 <= x1 or y2 <= y1:
+            return None
+        crop = image[y1:y2, x1:x2]
+        return crop if crop.size > 0 else None
+
     def _make_robux(
         self, side_name: str, rbox: Optional[ResolvedRobuxBox], ocr_robux_map: dict[str, OCRTextResult]
     ) -> Optional[RobuxPrediction]:
@@ -273,6 +298,14 @@ class TradeEngine:
             return None
         ocr_r = ocr_robux_map.get(side_name)
         raw_text = ocr_r.text if ocr_r else ""
+        top_k_vals: list[tuple[int, float]] = []
+        if ocr_r and ocr_r.hypotheses:
+            seen_vals: set[int] = set()
+            for cand_txt, cand_prob in ocr_r.hypotheses:
+                val = self.ocr.parse_robux_int(cand_txt)
+                if val not in seen_vals:
+                    seen_vals.add(val)
+                    top_k_vals.append((val, float(cand_prob)))
         return RobuxPrediction(
             value=self.ocr.parse_robux_int(raw_text),
             confidence=ocr_r.confidence if ocr_r else 0.0,
@@ -281,6 +314,7 @@ class TradeEngine:
             line_bbox=rbox.line.bbox_xyxy,
             value_bbox=rbox.value.bbox_xyxy,
             det_confidence=rbox.line.confidence,
+            top_k=top_k_vals,
         )
 
     def _run_stages_after_detection(
@@ -361,7 +395,7 @@ class TradeEngine:
                 ("incoming", layout.incoming_robux),
             ):
                 if rbox is not None and rbox.value is not None:
-                    crop = self._safe_crop(img_np, rbox.value.bbox_xyxy, pad=2)
+                    crop = self._crop_robux_value(img_np, rbox)
                     if crop is not None:
                         all_robux_crops.append(crop)
                         all_robux_keys.append((img_idx, side_name))
@@ -401,6 +435,7 @@ class TradeEngine:
                     ocr_confidence=ocr_res.confidence if ocr_res else None,
                     ocr_triggered=(key in triggered_keys),
                     top_k=top_k,
+                    ocr_hypotheses=ocr_res.hypotheses if ocr_res else None,
                 )
                 side_items[side_name].append(pred_item)
 
