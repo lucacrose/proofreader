@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 
 from ..config import OCR_INPUT_HEIGHT, OCR_MAX_WIDTH, OCR_MIN_WIDTH
-from ..runtime.backend import RuntimeBackend
+from ..runtime.backend import IOBindingSession, RuntimeBackend
 
 
 @dataclass
@@ -99,6 +99,7 @@ class ONNXTextRecognizer:
         backend: RuntimeBackend,
         width_bucket_step: int = 32,
         input_name: str = "x",
+        input_layout: Optional[str] = None,
     ):
         self.session, self.provider = backend.create_session(
             model_path,
@@ -108,11 +109,19 @@ class ONNXTextRecognizer:
                 (32, 3, OCR_INPUT_HEIGHT, OCR_MAX_WIDTH),
             ),
             trt_input_name=input_name,
+            trt_input_layout=input_layout,
         )
         self.input_meta = self.session.get_inputs()[0]
         self.input_name = self.input_meta.name
-        self.input_dtype = np.float16 if "float16" in self.input_meta.type else np.float32
+        self.is_nhwc_uint8 = "uint8" in self.input_meta.type
+        if self.is_nhwc_uint8:
+            self.input_dtype = np.uint8
+        elif "float16" in self.input_meta.type:
+            self.input_dtype = np.float16
+        else:
+            self.input_dtype = np.float32
         self.width_bucket_step = width_bucket_step
+        self._runner = IOBindingSession(self.session, self.provider)
 
         output_shape = self.session.get_outputs()[0].shape
         raw_vocab = _load_vocab(vocab_path)
@@ -143,25 +152,37 @@ class ONNXTextRecognizer:
         if not strips:
             return []
 
+        is_cuda = getattr(self, "provider", None) == "CUDAExecutionProvider"
+        is_nhwc_u8 = bool(getattr(self, "is_nhwc_uint8", False))
+        runner = getattr(self, "_runner", None)
+
         prepped = [self._prepare_strip(s) for s in strips]
-        indexed = sorted(enumerate(prepped), key=lambda pair: pair[1].shape[1])
-
-        buckets: list[list[tuple[int, np.ndarray]]] = []
-        for orig_idx, img in indexed:
-            w = img.shape[1]
-            if not buckets or (w - buckets[-1][0][1].shape[1]) > self.width_bucket_step:
-                buckets.append([(orig_idx, img)])
-            else:
-                buckets[-1].append((orig_idx, img))
-
         raw_outputs: list[Optional[np.ndarray]] = [None] * len(strips)
-        max_batch = 32
+        if is_cuda:
+            # Pin CUDA OCR to one fixed (B=8, W=OCR_MAX_WIDTH) shape to prevent cuDNN plan re-search.
+            max_batch = 8
+            buckets: list[list[tuple[int, np.ndarray]]] = [list(enumerate(prepped))]
+        else:
+            max_batch = 32
+            indexed = sorted(enumerate(prepped), key=lambda pair: pair[1].shape[1])
+            buckets = []
+            for orig_idx, img in indexed:
+                w = img.shape[1]
+                if not buckets or (w - buckets[-1][0][1].shape[1]) > self.width_bucket_step:
+                    buckets.append([(orig_idx, img)])
+                else:
+                    buckets[-1].append((orig_idx, img))
+
         for bucket in buckets:
             for start in range(0, len(bucket), max_batch):
                 sub_bucket = bucket[start : start + max_batch]
-                max_w = max(item[1].shape[1] for item in sub_bucket)
-                # Align to multiple of 8 for clean CNN downsampling
-                bucket_w = int(math.ceil(max_w / 8.0) * 8)
+                if is_cuda:
+                    bucket_w = OCR_MAX_WIDTH
+                else:
+                    max_w = max(item[1].shape[1] for item in sub_bucket)
+                    # Align to multiple of 8 for clean CNN downsampling
+                    bucket_w = int(math.ceil(max_w / 8.0) * 8)
+
                 batch_imgs = []
                 for _, img in sub_bucket:
                     pad_r = bucket_w - img.shape[1]
@@ -171,14 +192,26 @@ class ONNXTextRecognizer:
                         img = cv2.copyMakeBorder(
                             img, 0, 0, 0, pad_r, cv2.BORDER_CONSTANT, value=pad_color
                         )
-                    normed = (img.astype(np.float32) / 255.0 - 0.5) / 0.5
-                    batch_imgs.append(np.transpose(normed, (2, 0, 1)))
+                    if is_nhwc_u8:
+                        batch_imgs.append(img)
+                    else:
+                        normed = (img.astype(np.float32) / 255.0 - 0.5) / 0.5
+                        batch_imgs.append(np.transpose(normed, (2, 0, 1)))
 
                 batch_tensor = np.ascontiguousarray(np.stack(batch_imgs, axis=0))
-                if self.input_dtype == np.float16:
+                if not is_nhwc_u8 and self.input_dtype == np.float16:
                     batch_tensor = batch_tensor.astype(np.float16)
 
-                preds = self.session.run(None, {self.input_name: batch_tensor})[0].astype(np.float32)
+                orig_b = len(sub_bucket)
+                run_tensor = batch_tensor
+                if is_cuda and orig_b < max_batch:
+                    pad_tail = np.repeat(batch_tensor[-1:], max_batch - orig_b, axis=0)
+                    run_tensor = np.concatenate([batch_tensor, pad_tail], axis=0)
+
+                if runner is not None:
+                    preds = runner.run(run_tensor)[:orig_b].astype(np.float32)
+                else:
+                    preds = self.session.run(None, {self.input_name: run_tensor})[0][:orig_b].astype(np.float32)
                 for row_i, (orig_idx, img) in enumerate(sub_bucket):
                     # Trim timesteps proportional to actual unpadded width so padding doesn't emit junk
                     valid_steps = max(1, int(math.ceil(preds.shape[1] * (img.shape[1] / float(bucket_w)))))

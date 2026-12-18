@@ -28,6 +28,21 @@ from .schema import (
 )
 
 ImageInput = Union[str, Path, np.ndarray, bytes, io.BytesIO]
+_TURBO_JPEG = None
+_TURBO_CHECKED = False
+
+
+def _get_turbojpeg():
+    global _TURBO_JPEG, _TURBO_CHECKED
+    if not _TURBO_CHECKED:
+        _TURBO_CHECKED = True
+        try:
+            from turbojpeg import TurboJPEG
+
+            _TURBO_JPEG = TurboJPEG()
+        except Exception:
+            _TURBO_JPEG = None
+    return _TURBO_JPEG
 
 
 def load_image(image: ImageInput) -> np.ndarray:
@@ -38,6 +53,13 @@ def load_image(image: ImageInput) -> np.ndarray:
         image = image.getvalue()
 
     if isinstance(image, bytes):
+        if image[:3] == b"\xff\xd8\xff":
+            tj = _get_turbojpeg()
+            if tj is not None:
+                try:
+                    return tj.decode(image)
+                except Exception:
+                    pass
         nparr = np.frombuffer(image, np.uint8)
         img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
         if img is None:
@@ -45,6 +67,14 @@ def load_image(image: ImageInput) -> np.ndarray:
         return img
 
     image_str = str(image)
+    if image_str.lower().endswith((".jpg", ".jpeg")):
+        tj = _get_turbojpeg()
+        if tj is not None:
+            try:
+                with open(image_str, "rb") as f:
+                    return tj.decode(f.read())
+            except Exception:
+                pass
     img = cv2.imread(image_str)
     if img is None:
         raise ValueError(f"Failed to load image: {image_str}")
@@ -60,6 +90,7 @@ class TradeEngine:
         precision: str = "auto",
         top_k: int = DEFAULT_TOP_K,
         bundle_dir: Optional[Path] = None,
+        warmup: bool = False,
     ):
         self.default_top_k = top_k
         self.backend = RuntimeBackend(device=device, precision=precision)
@@ -68,9 +99,15 @@ class TradeEngine:
             precision=self.backend.selection.bundle_precision
         )
 
-        self.detector = ONNXDetector(self.assets.detector_path, self.backend)
+        self.detector = ONNXDetector(
+            self.assets.detector_path,
+            self.backend,
+            **self._stage_kwargs(self.assets.detector_input_name, self.assets.detector_input_layout),
+        )
 
-        # Prevent FP16 models from running on CPU fallback when GPU EP init fails
+        # Prevent FP16 models from running on CPU fallback when GPU EP init fails (full or partial)
+        cpu_assets = None
+        cpu_backend = None
         if (
             self.backend.precision == "auto"
             and self.assets.precision == "fp16"
@@ -86,18 +123,68 @@ class TradeEngine:
                 )
                 self.assets = int8_assets
                 self.backend = RuntimeBackend(device="cpu", precision="int8")
-                self.detector = ONNXDetector(self.assets.detector_path, self.backend)
+                self.detector = ONNXDetector(
+                    self.assets.detector_path,
+                    self.backend,
+                    **self._stage_kwargs(
+                        self.assets.detector_input_name, self.assets.detector_input_layout
+                    ),
+                )
 
         self.item_db: list[dict] = json.loads(
             self.assets.item_database_path.read_text(encoding="utf-8")
         )
         self.resolver = SpatialResolver()
         self.embedder = VisualEmbedder(
-            self.assets.embedder_path, self.assets.prototypes_path, self.backend
+            self.assets.embedder_path,
+            self.assets.prototypes_path,
+            self.backend,
+            **self._stage_kwargs(self.assets.embedder_input_name, self.assets.embedder_input_layout),
         )
         self.ocr = ONNXTextRecognizer(
-            self.assets.ocr_rec_path, self.assets.ocr_vocab_path, self.backend
+            self.assets.ocr_rec_path,
+            self.assets.ocr_vocab_path,
+            self.backend,
+            **self._stage_kwargs(self.assets.ocr_input_name, self.assets.ocr_input_layout),
         )
+
+        if self.backend.precision == "auto" and self.assets.precision == "fp16":
+            if (
+                self.embedder.provider == "CPUExecutionProvider"
+                or self.ocr.provider == "CPUExecutionProvider"
+            ):
+                cpu_assets = cpu_assets or bundle_mgr.ensure_bundle(precision="int8")
+                if cpu_assets.precision == "int8":
+                    cpu_backend = cpu_backend or RuntimeBackend(device="cpu", precision="int8")
+                    if self.embedder.provider == "CPUExecutionProvider":
+                        warnings.warn(
+                            "Embedder fell back to CPUExecutionProvider; reloading INT8 embedder.",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                        self.embedder = VisualEmbedder(
+                            cpu_assets.embedder_path,
+                            cpu_assets.prototypes_path,
+                            cpu_backend,
+                            **self._stage_kwargs(
+                                cpu_assets.embedder_input_name, cpu_assets.embedder_input_layout
+                            ),
+                        )
+                    if self.ocr.provider == "CPUExecutionProvider":
+                        warnings.warn(
+                            "OCR fell back to CPUExecutionProvider; reloading CPU OCR model.",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                        self.ocr = ONNXTextRecognizer(
+                            cpu_assets.ocr_rec_path,
+                            cpu_assets.ocr_vocab_path,
+                            cpu_backend,
+                            **self._stage_kwargs(
+                                cpu_assets.ocr_input_name, cpu_assets.ocr_input_layout
+                            ),
+                        )
+
         fusion_cfg = FusionConfig.from_json(self.assets.fusion_config_path)
         self.fusion = MultimodalFusion(
             item_db=self.item_db,
@@ -120,6 +207,48 @@ class TradeEngine:
             )
             self.provider = f"mixed({','.join(unique_provs)})"
         self.model_version = self.assets.model_version
+        if warmup:
+            self.warmup()
+
+    def warmup(self) -> None:
+        """Warm expected static/bucket shapes on GPU EPs to avoid first-call autotune spikes."""
+        det_w, det_h = self.detector.input_size
+        dummy_img = np.zeros((det_h, det_w, 3), dtype=np.uint8)
+        for _ in range(2):
+            self.detector.detect(dummy_img)
+        if self.detector.provider == "TensorrtExecutionProvider":
+            self.detector.detect_batch([dummy_img] * 4)
+
+        emb_w, emb_h = self.embedder.input_size
+        dummy_crop = np.zeros((emb_h, emb_w, 3), dtype=np.uint8)
+        if self.embedder.provider == "CUDAExecutionProvider":
+            for _ in range(2):
+                self.embedder.encode_crops([dummy_crop] * 8)
+        else:
+            emb_batches = (1, 4, 8) if self.embedder.provider == "TensorrtExecutionProvider" else (1, 4)
+            for bs in emb_batches:
+                self.embedder.encode_crops([dummy_crop] * bs)
+
+        if self.ocr.provider == "CUDAExecutionProvider":
+            dummy_strip = np.zeros((48, 320, 3), dtype=np.uint8)
+            for _ in range(2):
+                self.ocr.recognize_batch([dummy_strip] * 8, [])
+        else:
+            ocr_batches = (1, 4) if self.ocr.provider == "TensorrtExecutionProvider" else (1,)
+            ocr_widths = (128, 256) if self.ocr.provider == "TensorrtExecutionProvider" else (128,)
+            for bs in ocr_batches:
+                for ow in ocr_widths:
+                    dummy_strip = np.zeros((48, ow, 3), dtype=np.uint8)
+                    self.ocr.recognize_batch([dummy_strip] * bs, [])
+
+    @staticmethod
+    def _stage_kwargs(input_name: Optional[str], input_layout: Optional[str]) -> dict[str, str]:
+        kwargs: dict[str, str] = {}
+        if input_name:
+            kwargs["input_name"] = input_name
+        if input_layout:
+            kwargs["input_layout"] = input_layout
+        return kwargs
 
     @staticmethod
     def _safe_crop(

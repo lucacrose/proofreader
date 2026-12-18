@@ -8,6 +8,8 @@ import sys
 from typing import Any, Literal, Optional
 import warnings
 
+import numpy as np
+
 try:
     import onnxruntime as ort
 except ImportError as exc:
@@ -102,6 +104,7 @@ _PROVIDER_WATERFALL: list[tuple[str, PrecisionMode]] = [
     ("CoreMLExecutionProvider", "fp16"),
     ("DmlExecutionProvider", "fp16"),
     ("OpenVINOExecutionProvider", "int8"),
+    ("XNNPACKExecutionProvider", "int8"),
     ("CPUExecutionProvider", "int8"),
 ]
 
@@ -113,7 +116,8 @@ _DEVICE_ALIASES: dict[str, list[tuple[str, PrecisionMode]]] = {
     "coreml": [("CoreMLExecutionProvider", "fp16"), ("CPUExecutionProvider", "int8")],
     "directml": [("DmlExecutionProvider", "fp16"), ("CPUExecutionProvider", "int8")],
     "dml": [("DmlExecutionProvider", "fp16"), ("CPUExecutionProvider", "int8")],
-    "openvino": [("OpenVINOExecutionProvider", "int8"), ("CPUExecutionProvider", "int8")],
+    "openvino": [("OpenVINOExecutionProvider", "int8"), ("XNNPACKExecutionProvider", "int8"), ("CPUExecutionProvider", "int8")],
+    "xnnpack": [("XNNPACKExecutionProvider", "int8"), ("CPUExecutionProvider", "int8")],
     "cpu": [("CPUExecutionProvider", "int8")],
 }
 
@@ -156,21 +160,34 @@ class RuntimeBackend:
         self.available_providers = set(ort.get_available_providers())
         self.selection = self._select_provider()
 
-    def _provider_options(self, provider: str) -> dict[str, Any]:
+    def _provider_options(
+        self,
+        provider: str,
+        precision: Optional[str] = None,
+        enable_cuda_graph: bool = False,
+    ) -> dict[str, Any]:
         if provider == "TensorrtExecutionProvider":
             trt_cache = self.cache_dir / "trt_cache"
             trt_cache.mkdir(parents=True, exist_ok=True)
-            return {
+            opts: dict[str, Any] = {
                 "trt_fp16_enable": True,
                 "trt_engine_cache_enable": True,
                 "trt_engine_cache_path": str(trt_cache),
                 "trt_timing_cache_enable": True,
             }
+            if (precision or self.precision) == "int8":
+                opts["trt_int8_enable"] = True
+            return opts
         if provider == "CUDAExecutionProvider":
-            return {
-                "cudnn_conv_algo_search": "HEURISTIC",
+            opts = {
+                "cudnn_conv_algo_search": "EXHAUSTIVE",
+                "arena_extend_strategy": "kSameAsRequested",
+                "cudnn_conv_use_max_workspace": "1",
                 "do_copy_in_default_stream": True,
             }
+            if enable_cuda_graph:
+                opts["enable_cuda_graph"] = "1"
+            return opts
         return {}
 
     def _select_provider(self) -> ProviderSelection:
@@ -204,24 +221,47 @@ class RuntimeBackend:
         return ProviderSelection(
             provider=chosen_provider,
             bundle_precision=bundle_prec,
-            provider_options=self._provider_options(chosen_provider),
+            provider_options=self._provider_options(chosen_provider, precision=bundle_prec),
             fallback_chain=[p for p, _ in chain],
         )
 
     @staticmethod
-    def _peek_input_name(model_path: Path) -> str:
+    def _peek_input_meta(model_path: Path) -> tuple[str, bool]:
+        try:
+            import onnx  # optional lightweight metadata read when onnx is installed
+
+            model_proto = onnx.load(str(model_path), load_external_data=False)
+            inp = model_proto.graph.input[0]
+            dims = inp.type.tensor_type.shape.dim
+            is_nhwc = len(dims) == 4 and (dims[3].dim_value == 3 or "uint8" in str(inp.type.tensor_type.elem_type))
+            if inp.type.tensor_type.elem_type == 2:  # TensorProto.UINT8
+                is_nhwc = True
+            return inp.name, is_nhwc
+        except Exception:
+            pass
+
         opts = ort.SessionOptions()
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
         opts.intra_op_num_threads = 1
         opts.inter_op_num_threads = 1
         sess = ort.InferenceSession(str(model_path), sess_options=opts, providers=["CPUExecutionProvider"])
-        return sess.get_inputs()[0].name
+        meta = sess.get_inputs()[0]
+        is_nhwc = "uint8" in meta.type or (len(meta.shape) == 4 and meta.shape[3] == 3)
+        return meta.name, is_nhwc
+
+    @staticmethod
+    def _nchw_to_nhwc_profile(shape: tuple[int, ...]) -> tuple[int, ...]:
+        if len(shape) == 4 and shape[1] == 3:
+            return (shape[0], shape[2], shape[3], shape[1])
+        return shape
 
     def create_session(
         self,
         model_path: Path,
         trt_shape_profile: Optional[tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]] = None,
         trt_input_name: Optional[str] = None,
+        trt_input_layout: Optional[str] = None,
+        enable_cuda_graph: bool = False,
     ) -> tuple[ort.InferenceSession, str]:
         """Instantiate an InferenceSession, falling back down the EP chain if init fails."""
         if not model_path.exists():
@@ -229,21 +269,29 @@ class RuntimeBackend:
 
         sess_opts = ort.SessionOptions()
         sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        sess_opts.enable_mem_pattern = True
         sess_opts.intra_op_num_threads = _physical_cpu_count()
         sess_opts.inter_op_num_threads = 1
 
         trt_profile_opts: dict[str, Any] = {}
         if trt_shape_profile is not None and "TensorrtExecutionProvider" in self.selection.fallback_chain:
             min_s, opt_s, max_s = trt_shape_profile
-            inp_name = trt_input_name
-            if not inp_name:
-                try:
-                    import onnx  # optional lightweight metadata read when onnx is installed
+            if trt_input_name and trt_input_layout:
+                inp_name = trt_input_name
+                is_nhwc = "nhwc" in trt_input_layout.lower()
+            else:
+                inspected_name, inspected_nhwc = self._peek_input_meta(model_path)
+                inp_name = trt_input_name or inspected_name
+                is_nhwc = (
+                    "nhwc" in trt_input_layout.lower()
+                    if trt_input_layout
+                    else inspected_nhwc
+                )
+            if is_nhwc:
+                min_s = self._nchw_to_nhwc_profile(min_s)
+                opt_s = self._nchw_to_nhwc_profile(opt_s)
+                max_s = self._nchw_to_nhwc_profile(max_s)
 
-                    model_proto = onnx.load(str(model_path), load_external_data=False)
-                    inp_name = model_proto.graph.input[0].name
-                except Exception:
-                    inp_name = self._peek_input_name(model_path)
             trt_profile_opts = {
                 "trt_profile_min_shapes": f"{inp_name}:{'x'.join(map(str, min_s))}",
                 "trt_profile_opt_shapes": f"{inp_name}:{'x'.join(map(str, opt_s))}",
@@ -252,7 +300,11 @@ class RuntimeBackend:
 
         last_error: Optional[Exception] = None
         for provider in self.selection.fallback_chain:
-            opts = self._provider_options(provider)
+            opts = self._provider_options(
+                provider,
+                precision=self.selection.bundle_precision,
+                enable_cuda_graph=enable_cuda_graph,
+            )
             if provider == "TensorrtExecutionProvider" and trt_profile_opts:
                 opts = {**opts, **trt_profile_opts}
             providers_arg: list[Any] = [(provider, opts)] if opts else [provider]
@@ -273,3 +325,47 @@ class RuntimeBackend:
         raise RuntimeError(
             f"Failed to load ONNX model {model_path} with providers {self.selection.fallback_chain}: {last_error}"
         )
+
+
+class IOBindingSession:
+    """Thin IOBinding wrapper reusing device allocations for GPU EPs with safe session.run fallback."""
+
+    def __init__(self, session: ort.InferenceSession, provider: str):
+        self.session = session
+        self.provider = provider
+        outputs = session.get_outputs() if hasattr(session, "get_outputs") else []
+        inputs = session.get_inputs() if hasattr(session, "get_inputs") else []
+        self.use_iobinding = (
+            provider == "CUDAExecutionProvider"
+            and hasattr(session, "io_binding")
+            and hasattr(ort, "OrtValue")
+            and bool(outputs)
+            and bool(inputs)
+        )
+        self._input_name = inputs[0].name if inputs else ""
+        self._output_name = outputs[0].name if outputs else ""
+        self._dev_inputs: dict[tuple[tuple[int, ...], Any], Any] = {}
+
+    def run(self, feed_array: np.ndarray) -> np.ndarray:
+        if not self.use_iobinding:
+            return self.session.run(None, {self._input_name: feed_array})[0]
+        try:
+            key = (tuple(feed_array.shape), feed_array.dtype)
+            dev_in = self._dev_inputs.get(key)
+            if dev_in is None:
+                # Cap cached input buffers cleanly across discrete shape buckets
+                if len(self._dev_inputs) >= 16:
+                    self._dev_inputs.clear()
+                dev_in = ort.OrtValue.ortvalue_from_shape_and_type(
+                    list(feed_array.shape), feed_array.dtype, "cuda", 0
+                )
+                self._dev_inputs[key] = dev_in
+            dev_in.update_inplace(feed_array)
+            iob = self.session.io_binding()
+            iob.bind_ortvalue_input(self._input_name, dev_in)
+            iob.bind_output(self._output_name, "cuda")
+            self.session.run_with_iobinding(iob)
+            return iob.get_outputs()[0].numpy()
+        except Exception:
+            self.use_iobinding = False
+            return self.session.run(None, {self._input_name: feed_array})[0]

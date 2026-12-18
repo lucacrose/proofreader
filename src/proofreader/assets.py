@@ -75,6 +75,12 @@ class ResolvedBundle:
     fusion_config_path: Path
     ocr_vocab_path: Path
     item_database_path: Path
+    detector_input_name: Optional[str] = None
+    embedder_input_name: Optional[str] = None
+    ocr_input_name: Optional[str] = None
+    detector_input_layout: Optional[str] = None
+    embedder_input_layout: Optional[str] = None
+    ocr_input_layout: Optional[str] = None
 
 
 class AssetManager:
@@ -176,4 +182,10 @@ class AssetManager:
             fusion_config_path=fusion_config_path,
             ocr_vocab_path=ocr_vocab_path,
             item_database_path=item_db_path,
+            detector_input_name=bundle_files["detector"].get("input_name"),
+            embedder_input_name=bundle_files["embedder"].get("input_name"),
+            ocr_input_name=bundle_files["ocr_rec"].get("input_name"),
+            detector_input_layout=bundle_files["detector"].get("input_layout"),
+            embedder_input_layout=bundle_files["embedder"].get("input_layout"),
+            ocr_input_layout=bundle_files["ocr_rec"].get("input_layout"),
         )

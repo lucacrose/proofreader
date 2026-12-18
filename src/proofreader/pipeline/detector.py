@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 
 from ..config import CLASS_NAMES, DEFAULT_CONF_THRESHOLD, DEFAULT_NMS_IOU_THRESHOLD, DETECTOR_INPUT_SIZE
-from ..runtime.backend import RuntimeBackend
+from ..runtime.backend import IOBindingSession, RuntimeBackend
 from ..schema import Detection
 
 
@@ -53,25 +53,40 @@ class ONNXDetector:
         class_names: Optional[dict[int, str]] = None,
         nms_iou_threshold: float = DEFAULT_NMS_IOU_THRESHOLD,
         input_name: str = "images",
+        input_layout: Optional[str] = None,
     ):
         det_w, det_h = DETECTOR_INPUT_SIZE
         self.session, self.provider = backend.create_session(
             model_path,
             trt_shape_profile=((1, 3, det_h, det_w), (4, 3, det_h, det_w), (16, 3, det_h, det_w)),
             trt_input_name=input_name,
+            trt_input_layout=input_layout,
         )
         self.input_meta = self.session.get_inputs()[0]
         self.input_name = self.input_meta.name
-        self.input_dtype = np.float16 if "float16" in self.input_meta.type else np.float32
+        self.is_nhwc_uint8 = "uint8" in self.input_meta.type
+        if self.is_nhwc_uint8:
+            self.input_dtype = np.uint8
+        elif "float16" in self.input_meta.type:
+            self.input_dtype = np.float16
+        else:
+            self.input_dtype = np.float32
+
         self.input_size = DETECTOR_INPUT_SIZE
         shape = self.input_meta.shape
-        if len(shape) == 4 and isinstance(shape[2], int) and isinstance(shape[3], int):
-            self.input_size = (int(shape[3]), int(shape[2]))
+        if len(shape) == 4:
+            if self.is_nhwc_uint8 and isinstance(shape[1], int) and isinstance(shape[2], int):
+                self.input_size = (int(shape[2]), int(shape[1]))
+            elif not self.is_nhwc_uint8 and isinstance(shape[2], int) and isinstance(shape[3], int):
+                self.input_size = (int(shape[3]), int(shape[2]))
         self.class_names = class_names or CLASS_NAMES
         self.nms_iou_threshold = nms_iou_threshold
+        self._runner = IOBindingSession(self.session, self.provider)
 
     def _preprocess(self, image: np.ndarray) -> tuple[np.ndarray, float, tuple[float, float]]:
         padded, scale, (pad_x, pad_y) = _letterbox(image, self.input_size)
+        if self.is_nhwc_uint8:
+            return np.ascontiguousarray(padded[np.newaxis, ...]), scale, (pad_x, pad_y)
         rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
         chw = np.transpose(rgb, (2, 0, 1))
         tensor = (chw.astype(np.float32) / 255.0)[np.newaxis, ...]
@@ -180,9 +195,9 @@ class ONNXDetector:
     ) -> list[Detection]:
         orig_h, orig_w = image.shape[:2]
         inp, scale, (pad_x, pad_y) = self._preprocess(image)
-        outputs = self.session.run(None, {self.input_name: inp})
+        output = self._runner.run(inp)
         return self._postprocess_single(
-            outputs[0][0], orig_w, orig_h, scale, pad_x, pad_y, conf_threshold
+            output[0], orig_w, orig_h, scale, pad_x, pad_y, conf_threshold
         )
 
     def detect_batch(
@@ -192,8 +207,9 @@ class ONNXDetector:
     ) -> list[list[Detection]]:
         if not images:
             return []
-        if len(images) == 1:
-            return [self.detect(images[0], conf_threshold=conf_threshold)]
+        # ORT CUDA EP invalidates cuDNN plans when batch changes, so keep CUDA fixed at B=1.
+        if len(images) == 1 or self.provider == "CUDAExecutionProvider":
+            return [self.detect(img, conf_threshold=conf_threshold) for img in images]
 
         prepped = [self._preprocess(img) for img in images]
         max_batch = 16
@@ -202,8 +218,9 @@ class ONNXDetector:
             sub_images = images[start : start + max_batch]
             sub_prepped = prepped[start : start + max_batch]
             batch_tensor = np.concatenate([p[0] for p in sub_prepped], axis=0)
+            orig_b = len(sub_images)
             try:
-                outputs = self.session.run(None, {self.input_name: batch_tensor})[0]
+                outputs = self._runner.run(batch_tensor)[:orig_b]
                 for idx, (img, (_, scale, (pad_x, pad_y))) in enumerate(zip(sub_images, sub_prepped)):
                     oh, ow = img.shape[:2]
                     results.append(

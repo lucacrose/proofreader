@@ -11,6 +11,7 @@ from typing import Any, Iterable, Optional
 import cv2
 import numpy as np
 import onnx
+from onnx import TensorProto, helper
 from onnxruntime.quantization import (
     CalibrationDataReader,
     CalibrationMethod,
@@ -31,41 +32,15 @@ from proofreader.pipeline.detector import _letterbox
 from proofreader.train.embedder_trainer import MetricEmbedder
 
 _FP16_BLOCK_OPS = [
-    "ArrayFeatureExtractor",
-    "Binarizer",
-    "CastMap",
-    "CategoryMapper",
-    "DictVectorizer",
-    "FeatureVectorizer",
-    "Imputer",
-    "LabelEncoder",
-    "LinearClassifier",
-    "LinearRegressor",
-    "Normalizer",
-    "OneHotEncoder",
-    "RandomForestClassifier",
-    "RandomForestRegressor",
-    "SVMClassifier",
-    "SVMRegressor",
-    "Scaler",
-    "TreeEnsembleClassifier",
-    "TreeEnsembleRegressor",
-    "ZipMap",
-    "NonMaxSuppression",
-    "TopK",
-    "RoiAlign",
-    "Resize",
-    "Range",
-    "CumSum",
-    "Min",
-    "Max",
-    "ReduceMean",
-    "ReduceSum",
-    "ReduceL2",
-    "LpNormalization",
     "Softmax",
     "LayerNormalization",
-    "Sigmoid",
+    "ReduceMean",
+    "Pow",
+    "Sqrt",
+    "LpNormalization",
+    "TopK",
+    "NonMaxSuppression",
+    "Range",
 ]
 
 
@@ -95,6 +70,124 @@ def _slim_onnx(model_path: Path) -> None:
         print(f"Warning: onnxslim failed on {model_path.name} ({exc}); keeping raw ONNX.")
 
 
+def _dedupe_node_names(model: onnx.ModelProto) -> onnx.ModelProto:
+    seen: set[str] = set()
+    for idx, node in enumerate(model.graph.node):
+        if not node.name or node.name in seen:
+            node.name = f"{node.op_type}_{idx}"
+        seen.add(node.name)
+    return model
+
+
+def freeze_detector_spatial_dims(model: onnx.ModelProto, height: int = 640, width: int = 640) -> onnx.ModelProto:
+    """Lock spatial height/width while preserving dynamic batch axis for GPU shape folding."""
+    inp = model.graph.input[0]
+    dims = inp.type.tensor_type.shape.dim
+    if len(dims) == 4:
+        dims[2].ClearField("dim_param")
+        dims[2].dim_value = height
+        dims[3].ClearField("dim_param")
+        dims[3].dim_value = width
+    return model
+
+
+def fold_uint8_nhwc_preproc(
+    model: onnx.ModelProto,
+    *,
+    mean_rgb: tuple[float, float, float],
+    std_rgb: tuple[float, float, float],
+    bgr_to_rgb: bool = True,
+    dynamic_hw: bool = False,
+) -> onnx.ModelProto:
+    """Prepend uint8 NHWC BGR -> normalized NCHW float32 preprocessing to an ONNX graph."""
+    old_inp = model.graph.input[0]
+    if old_inp.type.tensor_type.elem_type == TensorProto.UINT8:
+        return model
+
+    old_name = old_inp.name
+    old_dims = old_inp.type.tensor_type.shape.dim
+    b_dim: int | str = (
+        old_dims[0].dim_param
+        if old_dims[0].dim_param
+        else (old_dims[0].dim_value if old_dims[0].dim_value > 0 else "batch")
+    )
+    if dynamic_hw:
+        h_dim: int | str = old_dims[2].dim_value if old_dims[2].dim_value > 0 else (old_dims[2].dim_param or "height")
+        w_dim: int | str = old_dims[3].dim_value if old_dims[3].dim_value > 0 else (old_dims[3].dim_param or "width")
+        nhwc_shape: list[int | str] = [b_dim, h_dim, w_dim, 3]
+    else:
+        nhwc_shape = [b_dim, int(old_dims[2].dim_value), int(old_dims[3].dim_value), 3]
+
+    inner_name = f"__nchw_float_{old_name}"
+    for node in model.graph.node:
+        for i, inp_n in enumerate(node.input):
+            if inp_n == old_name:
+                node.input[i] = inner_name
+
+    if bgr_to_rgb:
+        mean_arr = np.array([mean_rgb[2], mean_rgb[1], mean_rgb[0]], dtype=np.float32) * 255.0
+        scale_arr = np.array(
+            [1.0 / (255.0 * std_rgb[2]), 1.0 / (255.0 * std_rgb[1]), 1.0 / (255.0 * std_rgb[0])],
+            dtype=np.float32,
+        )
+        perm_idx = helper.make_tensor("__bgr2rgb_idx", TensorProto.INT64, [3], [2, 1, 0])
+    else:
+        mean_arr = np.array(mean_rgb, dtype=np.float32) * 255.0
+        scale_arr = np.array(
+            [1.0 / (255.0 * std_rgb[0]), 1.0 / (255.0 * std_rgb[1]), 1.0 / (255.0 * std_rgb[2])],
+            dtype=np.float32,
+        )
+
+    mean_init = helper.make_tensor("__preproc_mean", TensorProto.FLOAT, [1, 1, 1, 3], mean_arr.tolist())
+    scale_init = helper.make_tensor("__preproc_scale", TensorProto.FLOAT, [1, 1, 1, 3], scale_arr.tolist())
+
+    n_cast = helper.make_node("Cast", [old_name], ["__u8_f32"], to=TensorProto.FLOAT, name="__preproc_cast")
+    n_sub = helper.make_node("Sub", ["__u8_f32", "__preproc_mean"], ["__preproc_sub_out"], name="__preproc_sub")
+    n_mul = helper.make_node("Mul", ["__preproc_sub_out", "__preproc_scale"], ["__preproc_mul_out"], name="__preproc_mul")
+    preproc_nodes = [n_cast, n_sub, n_mul]
+    last = "__preproc_mul_out"
+    inits = [mean_init, scale_init]
+    if bgr_to_rgb:
+        inits.append(perm_idx)
+        preproc_nodes.append(
+            helper.make_node("Gather", [last, "__bgr2rgb_idx"], ["__preproc_rgb"], axis=3, name="__preproc_rgb")
+        )
+        last = "__preproc_rgb"
+    preproc_nodes.append(
+        helper.make_node("Transpose", [last], [inner_name], perm=[0, 3, 1, 2], name="__preproc_nchw")
+    )
+
+    new_inp = helper.make_tensor_value_info(old_name, TensorProto.UINT8, nhwc_shape)
+    model.graph.input.remove(old_inp)
+    model.graph.input.insert(0, new_inp)
+    for init in inits:
+        model.graph.initializer.append(init)
+    for idx, node in enumerate(preproc_nodes):
+        model.graph.node.insert(idx, node)
+    return _dedupe_node_names(model)
+
+
+def fold_uint8_nhwc_file(
+    src_path: Path,
+    dst_path: Path,
+    *,
+    mean_rgb: tuple[float, float, float],
+    std_rgb: tuple[float, float, float],
+    bgr_to_rgb: bool = True,
+    dynamic_hw: bool = False,
+) -> Path:
+    model = onnx.load(str(src_path))
+    folded = fold_uint8_nhwc_preproc(
+        model,
+        mean_rgb=mean_rgb,
+        std_rgb=std_rgb,
+        bgr_to_rgb=bgr_to_rgb,
+        dynamic_hw=dynamic_hw,
+    )
+    onnx.save(folded, str(dst_path))
+    return dst_path
+
+
 def convert_to_fp16(fp32_path: Path, fp16_path: Path) -> Path:
     model = onnx.load(str(fp32_path))
     fp16_model = float16.convert_float_to_float16(
@@ -102,6 +195,7 @@ def convert_to_fp16(fp32_path: Path, fp16_path: Path) -> Path:
         keep_io_types=True,
         op_block_list=_FP16_BLOCK_OPS,
     )
+    _dedupe_node_names(fp16_model)
     onnx.save(fp16_model, str(fp16_path))
     return fp16_path
 
@@ -121,7 +215,14 @@ def export_detector_onnx(yolo_pt: Path, out_fp32: Path) -> Path:
         )
     )
     shutil.copy2(exported, out_fp32)
+    if exported.resolve() != out_fp32.resolve() and exported.parent == yolo_pt.parent:
+        exported.unlink(missing_ok=True)
     _slim_onnx(out_fp32)
+    det_model = onnx.load(str(out_fp32))
+    freeze_detector_spatial_dims(
+        det_model, height=DETECTOR_INPUT_SIZE[1], width=DETECTOR_INPUT_SIZE[0]
+    )
+    onnx.save(det_model, str(out_fp32))
     return out_fp32
 
 
@@ -331,14 +432,42 @@ def build_release_bundle(
     ocr_fp32 = tmp_fp32 / "ocr_rec_fp32.onnx"
     shutil.copy2(ocr_fp32_onnx, ocr_fp32)
 
-    det_fp16 = convert_to_fp16(det_fp32, output_dir / "detector_fp16.onnx")
-    emb_fp16 = convert_to_fp16(emb_fp32, output_dir / "embedder_fp16.onnx")
-    ocr_fp16 = convert_to_fp16(ocr_fp32, output_dir / "ocr_rec_fp16.onnx")
-
     proto_data = np.load(prototypes_npz, allow_pickle=False)
     input_size = int(proto_data["input_size"])
     mean = proto_data["mean"].astype(np.float32)
     std = proto_data["std"].astype(np.float32)
+    emb_mean_rgb = (float(mean[0]), float(mean[1]), float(mean[2]))
+    emb_std_rgb = (float(std[0]), float(std[1]), float(std[2]))
+
+    # Fold uint8 NHWC preprocessing into FP16 graphs (and into quantized INT8 / CPU graphs after PTQ)
+    det_fp32_u8 = fold_uint8_nhwc_file(
+        det_fp32,
+        tmp_fp32 / "detector_fp32_u8.onnx",
+        mean_rgb=(0.0, 0.0, 0.0),
+        std_rgb=(1.0, 1.0, 1.0),
+        bgr_to_rgb=True,
+        dynamic_hw=False,
+    )
+    emb_fp32_u8 = fold_uint8_nhwc_file(
+        emb_fp32,
+        tmp_fp32 / "embedder_fp32_u8.onnx",
+        mean_rgb=emb_mean_rgb,
+        std_rgb=emb_std_rgb,
+        bgr_to_rgb=True,
+        dynamic_hw=False,
+    )
+    ocr_fp32_u8 = fold_uint8_nhwc_file(
+        ocr_fp32,
+        tmp_fp32 / "ocr_rec_fp32_u8.onnx",
+        mean_rgb=(0.5, 0.5, 0.5),
+        std_rgb=(0.5, 0.5, 0.5),
+        bgr_to_rgb=True,
+        dynamic_hw=True,
+    )
+
+    det_fp16 = convert_to_fp16(det_fp32_u8, output_dir / "detector_fp16.onnx")
+    emb_fp16 = convert_to_fp16(emb_fp32_u8, output_dir / "embedder_fp16.onnx")
+    ocr_fp16 = convert_to_fp16(ocr_fp32_u8, output_dir / "ocr_rec_fp16.onnx")
 
     rng = random.Random(42)
     image_exts = {".png", ".jpg", ".jpeg", ".webp"}
@@ -360,17 +489,33 @@ def build_release_bundle(
         if len(calib_crops) >= 512:
             break
 
-    det_int8 = quantize_detector_int8(det_fp32, output_dir / "detector_int8.onnx", calib_imgs)
+    det_int8 = quantize_detector_int8(det_fp32, tmp_fp32 / "detector_int8_nchw.onnx", calib_imgs)
+    det_int8 = fold_uint8_nhwc_file(
+        det_int8,
+        output_dir / "detector_int8.onnx",
+        mean_rgb=(0.0, 0.0, 0.0),
+        std_rgb=(1.0, 1.0, 1.0),
+        bgr_to_rgb=True,
+        dynamic_hw=False,
+    )
     emb_int8 = quantize_embedder_int8(
         emb_fp32,
-        output_dir / "embedder_int8.onnx",
+        tmp_fp32 / "embedder_int8_nchw.onnx",
         calib_crops,
         input_size=input_size,
         mean=mean,
         std=std,
     )
+    emb_int8 = fold_uint8_nhwc_file(
+        emb_int8,
+        output_dir / "embedder_int8.onnx",
+        mean_rgb=emb_mean_rgb,
+        std_rgb=emb_std_rgb,
+        bgr_to_rgb=True,
+        dynamic_hw=False,
+    )
     # Keep recognition-only PP-OCRv4-rec in FP32 (~7.7 MB) on CPU to preserve CTC character & Robux accuracy
-    ocr_cpu = shutil.copy2(ocr_fp32, output_dir / "ocr_rec_fp32.onnx")
+    ocr_cpu = shutil.copy2(ocr_fp32_u8, output_dir / "ocr_rec_fp32.onnx")
 
     # Copy shared files
     shutil.copy2(prototypes_npz, output_dir / "prototypes.npz")
@@ -380,13 +525,18 @@ def build_release_bundle(
 
     release_base_url = f"{base_url}/releases/download/{version_tag}"
 
-    def _entry(path: Path) -> dict[str, Any]:
-        return {
+    def _entry(path: Path, input_name: Optional[str] = None, input_layout: Optional[str] = None) -> dict[str, Any]:
+        item: dict[str, Any] = {
             "filename": path.name,
             "url": f"{release_base_url}/{path.name}",
             "size": path.stat().st_size,
             "sha256": compute_sha256(path),
         }
+        if input_name is not None:
+            item["input_name"] = input_name
+        if input_layout is not None:
+            item["input_layout"] = input_layout
+        return item
 
     manifest = {
         "version": version_tag.lstrip("v"),
@@ -400,14 +550,14 @@ def build_release_bundle(
         },
         "bundles": {
             "fp16": {
-                "detector": _entry(det_fp16),
-                "embedder": _entry(emb_fp16),
-                "ocr_rec": _entry(ocr_fp16),
+                "detector": _entry(det_fp16, input_name="images", input_layout="nhwc_uint8"),
+                "embedder": _entry(emb_fp16, input_name="images", input_layout="nhwc_uint8"),
+                "ocr_rec": _entry(ocr_fp16, input_name="x", input_layout="nhwc_uint8"),
             },
             "int8": {
-                "detector": _entry(det_int8),
-                "embedder": _entry(emb_int8),
-                "ocr_rec": _entry(Path(ocr_cpu)),
+                "detector": _entry(det_int8, input_name="images", input_layout="nhwc_uint8"),
+                "embedder": _entry(emb_int8, input_name="images", input_layout="nhwc_uint8"),
+                "ocr_rec": _entry(Path(ocr_cpu), input_name="x", input_layout="nhwc_uint8"),
             },
         },
     }

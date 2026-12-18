@@ -564,6 +564,193 @@ class TestSubcenterEmbedderAndBatchEngine(unittest.TestCase):
             self.assertEqual(p.outgoing.items[0].id, 101)
             self.assertEqual(p.outgoing.robux_value, 1250)
 
+    def test_partial_gpu_fallback_reloads_only_fallback_stage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp)
+            names = [
+                "detector_fp16.onnx",
+                "embedder_fp16.onnx",
+                "ocr_rec_fp16.onnx",
+                "detector_int8.onnx",
+                "embedder_int8.onnx",
+                "ocr_rec_fp32.onnx",
+                "prototypes.npz",
+                "fusion_config.json",
+                "ocr_vocab.txt",
+                "item_database.json",
+            ]
+            entries = {}
+            for n in names:
+                p = bdir / n
+                if n == "item_database.json":
+                    p.write_text(json.dumps([{"id": 101, "name": "Domino Crown"}]), encoding="utf-8")
+                elif n == "fusion_config.json":
+                    p.write_text(json.dumps({"weights": [1.0, 2.5, 4.5]}), encoding="utf-8")
+                elif n == "ocr_vocab.txt":
+                    p.write_text("0\n1\n", encoding="utf-8")
+                elif n == "prototypes.npz":
+                    np.savez(
+                        p,
+                        embeddings=np.ones((1, 2, 4), dtype=np.float16),
+                        item_ids=np.array([101], dtype=np.int64),
+                        input_size=np.array(224, dtype=np.int64),
+                    )
+                else:
+                    p.write_bytes(b"payload-" + n.encode("utf-8"))
+                entries[n] = {"filename": n, "size": p.stat().st_size, "sha256": compute_sha256(p)}
+
+            manifest = {
+                "version": "2.0.0",
+                "shared": {k: entries[k] for k in ("prototypes.npz", "fusion_config.json", "ocr_vocab.txt", "item_database.json")},
+                "bundles": {
+                    "fp16": {"detector": entries["detector_fp16.onnx"], "embedder": entries["embedder_fp16.onnx"], "ocr_rec": entries["ocr_rec_fp16.onnx"]},
+                    "int8": {"detector": entries["detector_int8.onnx"], "embedder": entries["embedder_int8.onnx"], "ocr_rec": entries["ocr_rec_fp32.onnx"]},
+                },
+            }
+            (bdir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+            ocr_calls = []
+
+            def _ocr_factory(path, vocab, backend, **kw):
+                ocr_calls.append(Path(path).name)
+                prov = "TensorrtExecutionProvider" if "fp16" in str(path) else "CPUExecutionProvider"
+                return MagicMock(provider=prov if "fp32" in str(path) else "CPUExecutionProvider")
+
+            fake_gpu_backend = MagicMock(precision="auto")
+            fake_gpu_backend.selection = MagicMock(provider="TensorrtExecutionProvider", bundle_precision="fp16")
+            fake_cpu_backend = MagicMock(precision="int8")
+            fake_cpu_backend.selection = MagicMock(provider="CPUExecutionProvider", bundle_precision="int8")
+
+            with patch("proofreader.engine.RuntimeBackend", side_effect=[fake_gpu_backend, fake_cpu_backend]), \
+                 patch("proofreader.engine.ONNXDetector", return_value=MagicMock(provider="TensorrtExecutionProvider")), \
+                 patch("proofreader.engine.VisualEmbedder", return_value=MagicMock(provider="TensorrtExecutionProvider", id_to_index={101: 0})), \
+                 patch("proofreader.engine.ONNXTextRecognizer", side_effect=_ocr_factory):
+                with warnings.catch_warnings(record=True):
+                    warnings.simplefilter("always")
+                    eng = TradeEngine(device="auto", precision="auto", bundle_dir=bdir)
+
+            self.assertEqual(ocr_calls, ["ocr_rec_fp16.onnx", "ocr_rec_fp32.onnx"])
+            self.assertEqual(eng.providers["detector"], "TensorrtExecutionProvider")
+            self.assertEqual(eng.providers["ocr"], "CPUExecutionProvider")
+
+    def test_nhwc_uint8_preprocessing_and_cuda_fixed_shapes(self):
+        from types import SimpleNamespace
+
+        # Detector NHWC uint8 + CUDA B=1 sequential batching
+        seen_det_shapes = []
+
+        class _DetSess:
+            def get_inputs(self):
+                return [SimpleNamespace(name="images", type="tensor(uint8)", shape=["batch", 640, 640, 3])]
+
+            def get_outputs(self):
+                return [SimpleNamespace(name="output0")]
+
+            def run(self, _out, feed):
+                arr = feed["images"]
+                seen_det_shapes.append((arr.shape, arr.dtype))
+                return [np.zeros((arr.shape[0], 300, 6), dtype=np.float32)]
+
+        det_backend = MagicMock()
+        det_backend.create_session.return_value = (_DetSess(), "CUDAExecutionProvider")
+        det = ONNXDetector(Path("dummy.onnx"), det_backend)
+        det._runner.use_iobinding = False
+        self.assertTrue(det.is_nhwc_uint8)
+        det.detect_batch([np.zeros((480, 640, 3), dtype=np.uint8) for _ in range(3)])
+        self.assertEqual(seen_det_shapes, [((1, 640, 640, 3), np.uint8)] * 3)
+
+        # Embedder NHWC uint8 + CUDA fixed B=8 padding
+        seen_emb_shapes = []
+
+        class _EmbSess:
+            def get_inputs(self):
+                return [SimpleNamespace(name="images", type="tensor(uint8)", shape=["batch", 160, 160, 3])]
+
+            def get_outputs(self):
+                return [SimpleNamespace(name="embeddings")]
+
+            def run(self, _out, feed):
+                arr = feed["images"]
+                seen_emb_shapes.append((arr.shape, arr.dtype))
+                return [np.ones((arr.shape[0], 4), dtype=np.float32)]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proto = Path(tmp) / "proto.npz"
+            np.savez(
+                proto,
+                embeddings=np.ones((1, 2, 4), dtype=np.float32),
+                item_ids=np.array([101], dtype=np.int64),
+                input_size=np.array(160, dtype=np.int64),
+            )
+            emb_backend = MagicMock()
+            emb_backend.create_session.return_value = (_EmbSess(), "CUDAExecutionProvider")
+            emb = VisualEmbedder(Path("dummy.onnx"), proto, emb_backend)
+            emb._runner.use_iobinding = False
+            self.assertTrue(emb.is_nhwc_uint8)
+            out_embs = emb.encode_crops([np.zeros((64, 64, 3), dtype=np.uint8) for _ in range(3)])
+            self.assertEqual(out_embs.shape, (3, 4))
+            self.assertEqual(seen_emb_shapes, [((8, 160, 160, 3), np.uint8)])
+
+        # OCR NHWC uint8 + CUDA fixed (B=8, W=320) padding
+        seen_ocr_shapes = []
+
+        class _OcrSess:
+            def get_inputs(self):
+                return [SimpleNamespace(name="x", type="tensor(uint8)", shape=["batch", 48, "width", 3])]
+
+            def get_outputs(self):
+                return [SimpleNamespace(name="out", shape=["batch", "time", 4])]
+
+            def run(self, _out, feed):
+                arr = feed["x"]
+                seen_ocr_shapes.append((arr.shape, arr.dtype))
+                probs = np.zeros((arr.shape[0], 20, 4), dtype=np.float32)
+                probs[:, :, 0] = 1.0
+                return [probs]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vocab = Path(tmp) / "vocab.txt"
+            vocab.write_text("0\n1\n", encoding="utf-8")
+            ocr_backend = MagicMock()
+            ocr_backend.create_session.return_value = (_OcrSess(), "CUDAExecutionProvider")
+            ocr = ONNXTextRecognizer(Path("dummy.onnx"), vocab, ocr_backend)
+            ocr._runner.use_iobinding = False
+            self.assertTrue(ocr.is_nhwc_uint8)
+            ocr._run_bucketed_inference([np.zeros((32, 90, 3), dtype=np.uint8), np.zeros((32, 170, 3), dtype=np.uint8)])
+            self.assertEqual(seen_ocr_shapes, [((8, 48, 320, 3), np.uint8)])
+
+    def test_openvino_and_xnnpack_aliases(self):
+        with patch(
+            "proofreader.runtime.backend.ort.get_available_providers",
+            return_value=["OpenVINOExecutionProvider", "XNNPACKExecutionProvider", "CPUExecutionProvider"],
+        ):
+            ov = RuntimeBackend(device="openvino")
+            self.assertEqual(ov.selection.provider, "OpenVINOExecutionProvider")
+            self.assertEqual(ov.selection.bundle_precision, "int8")
+
+            xn = RuntimeBackend(device="xnnpack")
+            self.assertEqual(xn.selection.provider, "XNNPACKExecutionProvider")
+            self.assertEqual(xn.selection.bundle_precision, "int8")
+
+    def test_fold_uint8_nhwc_and_freeze_spatial_dims(self):
+        import onnx
+        from onnx import TensorProto, helper
+        from proofreader.train.export_onnx import freeze_detector_spatial_dims, fold_uint8_nhwc_preproc
+
+        x = helper.make_tensor_value_info("images", TensorProto.FLOAT, ["batch", 3, "height", "width"])
+        y = helper.make_tensor_value_info("out", TensorProto.FLOAT, ["batch", 3, 64, 64])
+        node = helper.make_node("Identity", ["images"], ["out"], name="id_0")
+        graph = helper.make_graph([node], "test_g", [x], [y])
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+
+        freeze_detector_spatial_dims(model, height=64, width=64)
+        folded = fold_uint8_nhwc_preproc(model, mean_rgb=(0.0, 0.0, 0.0), std_rgb=(1.0, 1.0, 1.0), bgr_to_rgb=True)
+        inp = folded.graph.input[0]
+        dims = [d.dim_param or d.dim_value for d in inp.type.tensor_type.shape.dim]
+        self.assertEqual(inp.type.tensor_type.elem_type, TensorProto.UINT8)
+        self.assertEqual(dims, ["batch", 64, 64, 3])
+        onnx.checker.check_model(folded)
+
 
 if __name__ == "__main__":
     unittest.main()
