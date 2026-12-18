@@ -10,7 +10,7 @@ A cross-platform, PyTorch-free ONNX Runtime vision and scene-text engine for rea
 [![Runtime](https://img.shields.io/badge/runtime-ONNX%20Runtime-blueviolet)](https://onnxruntime.ai/)
 [![YOLO26](https://img.shields.io/badge/model-YOLO26-blueviolet)](https://github.com/ultralytics/ultralytics)
 
-Proofreader converts unstructured Roblox trade screenshots ("proofs") into typed, calibrated Python predictions (`TradePrediction`) or v1-compatible dictionaries. Version 2.0 replaces PyTorch, `transformers`, `ultralytics`, and `easyocr` at inference time with unified **ONNX Runtime** execution across **YOLO26n** UI detection, a compact **MobileNetV4-Conv-Medium** metric embedder trained with Sub-Center ArcFace, and **PP-OCRv4-rec** scene-text recognition.
+Proofreader converts unstructured Roblox trade screenshots ("proofs") into typed, calibrated Python predictions (`TradePrediction`) or v1-compatible dictionaries. Version 2.0 replaces PyTorch, `transformers`, `ultralytics`, and `easyocr` at inference time with unified **ONNX Runtime** execution across **YOLO26n** UI detection, a compact **MobileNetV4-Conv-Small** (`160×160` GeM) metric embedder trained with `K=3` Sub-Center ArcFace prototypes, and **RobloxSVTR** domain scene-text recognition (`FP16` GPU / `QOperator INT8` CPU).
 
 ## Why Proofreader?
 
@@ -28,22 +28,22 @@ Evaluated on an **RTX 5070** GPU and host CPU against the held-out adversarial `
 
 | Pipeline / Provider | Bundle | mAP@50 | mAP@50:95 | Top-1 (All / Matched) | Top-3 | 90%-Cov Acc | ECE (15-bin) | AUROC | Robux Exact | Trade Exact Match | Item-Set F1 | Fast-Path Rate |
 |:---|:---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| v1.2 Baseline (`pytorch:cuda`) | PyTorch + EasyOCR | 0.9050 | 0.7783 | 72.12% / — | 72.63% | 80.11% | 0.2312 | 0.9986 | **88.0%** | 50.0% | 78.69% | 19.83% |
-| **v2.0 TensorRT (`TensorrtExecutionProvider`)** | FP16 (~29.6 MB) | 0.9834 | **0.9026** | **90.88% / 92.15%** | **92.25%** | 99.61% | 0.0408 | 0.9973 | **92.2%** | **72.0%** | **90.64%** | **78.60%** |
-| v2.0 CUDA (`CUDAExecutionProvider`) | FP16 (~29.6 MB) | **0.9848** | **0.9026** | **90.88% / 92.15%** | 92.08% | **99.81%** | **0.0402** | **0.9976** | **92.2%** | **72.0%** | **90.64%** | **78.60%** |
-| v2.0 CPU (`CPUExecutionProvider`) | INT8 + FP32 OCR (~31.1 MB) | 0.9792 | 0.8933 | 90.53% / 91.96% | 91.39% | 99.03% | 0.0446 | 0.9880 | 92.0% | **72.0%** | 90.30% | 75.51% |
+| v1.2 Baseline (`pytorch:cuda`) | PyTorch + EasyOCR | 0.9050 | 0.7783 | 72.12% / — | 72.63% | 80.11% | 0.2312 | **0.9986** | 88.0% | 50.0% | 78.69% | 19.83% |
+| **v2.0 TensorRT (`TensorrtExecutionProvider`)** | FP16 (~24.3 MB) | **0.9861** | **0.9047** | 92.25% / 93.38% | **93.63%** | **100.0%** | 0.0218 | 0.9974 | 95.4% | 76.4% | 91.86% | **78.33%** |
+| v2.0 CUDA (`CUDAExecutionProvider`) | FP16 (~24.3 MB) | **0.9861** | 0.9037 | 92.08% / 93.21% | **93.63%** | **100.0%** | **0.0198** | 0.9978 | 95.6% | 76.4% | 91.69% | **78.33%** |
+| v2.0 CPU (`CPUExecutionProvider`) | QOperator INT8 (~23.0 MB) | 0.9804 | 0.8994 | **92.43% / 93.55%** | **93.63%** | **100.0%** | 0.0214 | 0.9957 | **96.0%** | **76.8%** | **92.19%** | 77.74% |
 
 <details>
-<summary>Visibility breakdown on <code>eval_test</code> (TensorRT FP16): 94.29% Top-1 / 95.71% Top-3 on identifiable items</summary>
+<summary>Visibility breakdown on <code>eval_test</code> (TensorRT FP16): 95.71% Top-1 / 97.14% Top-3 on identifiable items</summary>
 
 Of the $581$ item cards in `eval_test`, $21$ were generated with both the thumbnail and item name simultaneously occluded (`0.0%` identifiable signal). Across the remaining $560$ identifiable cards:
 
 | Visibility Regime | Cards | Top-1 | Top-3 |
 |:---|---:|---:|---:|
-| Thumbnail visible & name visible | 376 | **99.47%** | **99.47%** |
+| Thumbnail visible & name visible | 376 | **99.73%** | **99.73%** |
 | Name hidden, thumbnail visible | 87 | **98.85%** | **98.85%** |
-| Thumbnail hidden, name visible (OCR rescue) | 97 | **70.10%** | **78.35%** |
-| **All identifiable items** | **560** | **94.29%** | **95.71%** |
+| Thumbnail hidden, name visible (OCR rescue) | 97 | **77.32%** | **85.57%** |
+| **All identifiable items** | **560** | **95.71%** | **97.14%** |
 
 </details>
 
@@ -51,19 +51,19 @@ Of the $581$ item cards in `eval_test`, $21$ were generated with both the thumbn
 
 | Provider | P50 Total | P95 Total | P99 Total | Mean Total | Median Stage Breakdown (`detect` / `embed` / `ocr`) | Warm `example.png` Median | `analyze_batch` GPU Scaling |
 |:---|---:|---:|---:|---:|:---|---:|:---|
-| **TensorRT FP16 (`TensorrtExecutionProvider`)** | **15.96 ms** | **30.74 ms** | **36.69 ms** | **17.03 ms** | `5.43` / `3.52` / `1.88` ms | 31.51 ms | `19.59 ms` (b=1) → **`8.28 ms`/img** (b=16) |
-| CPU INT8 (`CPUExecutionProvider`) | 59.10 ms | 105.53 ms | 117.37 ms | 62.69 ms | `29.62` / `8.35` / `5.87` ms | 95.31 ms | — |
-| CUDA FP16 (`CUDAExecutionProvider`) | 89.41 ms | 183.65 ms | 436.81 ms | 94.90 ms | `11.47` / `65.13` / `32.15` ms | 58.89 ms | `69.01 ms` (b=1) → `34.76 ms`/img (b=8) |
+| **TensorRT FP16 (`TensorrtExecutionProvider`)** | **9.78 ms** | **18.30 ms** | **24.31 ms** | **9.89 ms** | `2.25` / `1.33` / `1.40` ms | **17.02 ms** | `9.78 ms` (b=1 P50) → **`7.96 ms`/img** (b=16) |
+| CUDA FP16 (`CUDAExecutionProvider`) | 15.04 ms | 27.04 ms | 29.78 ms | 15.59 ms | `4.95` / `2.32` / `3.24` ms | 25.94 ms | `15.04 ms` (b=1 P50) → `13.10 ms`/img (b=16) |
+| CPU INT8 (`CPUExecutionProvider`) | 52.42 ms | 88.45 ms | 99.36 ms | 55.35 ms | `27.57` / `3.39` / `3.76` ms | 79.05 ms | — |
 | v1.2 Baseline (`pytorch:cuda`) | 45.39 ms | 104.12 ms | 134.18 ms | 49.84 ms | `10.95` / `6.07` / `16.96` ms | — | — |
 
 > [!NOTE]
-> `eval_test` is an adversarial synthetic stress split designed for v2.0 regression testing (and differs from the private v1.2 real-world screenshot sample); calibration metrics (`ece_15`, `brier_score`, `auroc`, `risk_coverage`) are measured strictly on detected & matched items (`573` on GPU, `572` on CPU). `CoreMLExecutionProvider`, `DmlExecutionProvider`, and `OpenVINOExecutionProvider` are wired in `RuntimeBackend` and `pyproject.toml`, but were not benchmarked natively on the Windows/RTX 5070 test host. On CUDA without pre-warmed TensorRT engines, `CUDAExecutionProvider` starts in ~0.4s with no ahead-of-time engine build, whereas TensorRT incurs a one-time engine compilation pass stored in the cache directory.
+> `eval_test` is an adversarial synthetic stress split designed for v2.0 regression testing (and differs from the private v1.2 real-world screenshot sample); calibration metrics (`ece_15`, `brier_score`, `auroc`, `risk_coverage`) are measured strictly on detected & matched items (`574` across TensorRT, CUDA, and CPU), with each provider evaluated in a clean isolated process. `CoreMLExecutionProvider`, `DmlExecutionProvider`, and `OpenVINOExecutionProvider` are wired in `RuntimeBackend` and `pyproject.toml`, but were not benchmarked natively on the Windows/RTX 5070 test host. On CUDA without pre-warmed TensorRT engines, `CUDAExecutionProvider` starts in ~0.4s with no ahead-of-time engine build, whereas TensorRT incurs a one-time engine compilation pass stored in the cache directory.
 
 ## ✨ Key Features
 
 - **Zero Heavy Runtime Dependencies:** Runtime installs require only one `onnxruntime*` backend extra plus `numpy`, `opencv-python-headless`, `rapidfuzz`, `requests`, and `platformdirs`—no PyTorch, CUDA toolkit bloat in CPU installs, Transformers, Ultralytics, or EasyOCR.
-- **~30 MB Asset Footprint:** Automatically downloads and SHA-256-verifies only the ONNX bundle matching your active provider (`29.57 MB` FP16 + shared assets; `31.12 MB` CPU INT8 + shared assets) via `manifest.json`, with atomic file caching and automatic FP16-to-INT8 downgrade if a GPU provider falls back to CPU.
-- **Visual Fast-Path + OCR Fallback:** High-confidence 2-subcenter temperature-calibrated visual matches skip OCR (`78.60%` fast-path hit rate on `eval_test`), while occluded or ambiguous cards trigger batched `PP-OCRv4-rec` and multimodal fusion with full candidate fuzzy-score backfilling.
+- **~24 MB Asset Footprint:** Automatically downloads and SHA-256-verifies only the ONNX bundle matching your active provider (`19.96 MB` FP16 ONNX + `4.30 MB` shared assets = `24.25 MB`; `18.75 MB` `QOperator` CPU INT8 ONNX + `4.30 MB` shared assets = `23.04 MB`) via `manifest.json`, with atomic file caching and automatic FP16-to-INT8 downgrade if a GPU provider falls back to CPU.
+- **Visual Fast-Path + OCR Fallback:** High-confidence 3-subcenter temperature-calibrated visual matches skip OCR (`78.33%` fast-path hit rate on `eval_test`), while occluded or ambiguous cards trigger width-bucketed **RobloxSVTR** recognition with CatalogTrie CTC beam search and 7-feature multimodal fusion.
 - **Typed Predictions & Confidence Calibration:** Every predicted item includes calibrated Top-K candidates, decision provenance (`DecisionSource`), visual margin, raw OCR text/confidence (plus unmasked character probabilities on Robux digits), and per-stage timings + active provider reporting (`TradeEngine.providers`).
 - **Layout-Invariant Resolution:** Correctly handles incoming/outgoing headers, single-sided trades, arbitrary screen resolutions (720p–4K/mobile), Robux detection deduplication, and multi-line wrapped item names.
 
@@ -137,11 +137,11 @@ print(data["outgoing"]["item_count"], data["incoming"]["robux_value"])
 
 ## 🧩 How It Works
 
-1. **Detection (`ONNXDetector`):** Single batched forward pass with `YOLO26n` (`640×640` letterboxed) detecting `item_card`, `item_thumb`, `item_name`, `robux_line`, `robux_value`, `outgoing_header`, and `incoming_header`.
-2. **Spatial Resolution (`SpatialResolver`):** Splits trade sides via detected headers (`header_incoming` / `header_outgoing`) or scale-relative card gap heuristics (`gap_heuristic`), assigns names/thumbnails 1-to-1 by `IoA × confidence`, deduplicates overlapping Robux predictions, and sorts rows in scale-invariant grid order.
-3. **Metric Embedding (`VisualEmbedder`):** Encodes all detected thumbnails in a single ONNX batch through `MobileNetV4-Conv-Medium`, scoring L2-normalized embeddings against dark/light 2-subcenter prototypes for all 2,671 catalog items with post-hoc temperature scaling (`T*`).
-4. **Fast-Path & Scene-Text Recognition (`ONNXTextRecognizer`):** Cards passing the calibrated fast-path gate (`prob >= 0.97`, `cosine >= 0.70`, `margin >= 0.20`) skip OCR; remaining item names (split into single lines via horizontal edge projection) and Robux crops (masked CTC decoding over `{blank, 0-9, ','}` with unmasked character confidences) run in width-bucketed `PP-OCRv4-rec` ONNX batches with constant median edge padding.
-5. **Multimodal Fusion (`MultimodalFusion`):** Normalized 3-feature logistic fusion (`log P_vis`, visual cosine, and OCR confidence-weighted string similarity, backfilled for all visual candidates) with an explicit OOD confidence scaling gate.
+1. **Detection (`ONNXDetector`):** Single batched forward pass with `YOLO26n` (`640×640` NHWC `uint8` letterboxed, static `640×640` end-to-end NMS) detecting `item_card`, `item_thumb`, `item_name`, `robux_line`, `robux_value`, `outgoing_header`, and `incoming_header`.
+2. **Spatial Resolution (`SpatialResolver`):** Splits trade sides via detected headers (`header_incoming` / `header_outgoing`) or guarded scale-relative card gap heuristics (`gap_heuristic`), admits sub-threshold intra-panel detections (`>= 0.12`), assigns names/thumbnails 1-to-1 by `IoA × confidence`, recovers missing card text/thumb ROIs without fabricating thumbnails on text-only cards, deduplicates overlapping Robux predictions, and sorts rows in scale-invariant grid order.
+3. **Metric Embedding (`VisualEmbedder`):** Encodes detected thumbnails in one NHWC `uint8` ONNX batch through `MobileNetV4-Conv-Small` (`160×160` with static `p=2` RMS-GeM pooling), scoring L2-normalized `256`-d embeddings against `K=3` (dark / light / UI-occluded) subcenter prototypes for all 2,671 catalog items with post-hoc temperature scaling (`T* = 0.826`).
+4. **Fast-Path & Scene-Text Recognition (`ONNXTextRecognizer`):** Cards passing the calibrated fast-path gate (`prob >= 0.97`, `cosine >= 0.70`, `margin >= 0.20`) skip OCR; remaining item names (split into single lines via horizontal edge projection) and Robux crops run with Y-channel YCrCb contrast stretching through `RobloxSVTR` (`48×W` stride-2 CNN+SVTR backbone) using CatalogTrie CTC prefix beam search and grammar-constrained Robux beam decoding.
+5. **Multimodal Fusion (`MultimodalFusion`):** Calibrated 7-feature logistic fusion (`log P_vis`, visual cosine, visual margin, OCR similarity, prefix similarity, beam exact probability, and synthetic-thumbnail discount) with a synthetic blank-thumbnail guard and OOD confidence scaling gate.
 
 ![Diagram](https://github.com/lucacrose/proofreader/raw/main/docs/assets/flow_diagram.png)
 
@@ -193,27 +193,28 @@ python scripts/setup_items.py
 # 2. Generate synthetic screenshots & train detector/embedder
 python scripts/train_models.py
 
-# 3. Fit temperature scaling T*, fast-path thresholds, and fusion weights
+# 3. Fit temperature scaling T*, fast-path thresholds, and 7-feature fusion weights
 python -m proofreader.train.calibrate \
   --manifest src/proofreader/train/dataset/eval_cal/annotations_val.jsonl \
   --detector-onnx src/assets/release_v2/detector_fp16.onnx \
   --embedder-onnx src/assets/release_v2/embedder_fp16.onnx \
-  --prototypes src/assets/weights/prototypes_mobilenetv4_conv_medium.npz \
-  --ocr-onnx src/assets/weights/ocr_rec_fp32.onnx \
+  --prototypes src/assets/weights/prototypes_mobilenetv4_conv_small_160_gem_occ3.npz \
+  --ocr-onnx src/assets/release_v2/ocr_rec_fp16.onnx \
   --ocr-vocab src/assets/weights/ocr_vocab.txt \
   --item-db src/assets/item_database.json \
-  --output-fusion-json src/assets/weights/fusion_config.json
+  --output-fusion-json src/assets/weights/fusion_config_mobilenetv4_conv_small_160.json
 
-# 4. Export FP16 & INT8 ONNX bundles + manifest.json
+# 4. Export FP16 & QOperator INT8 ONNX bundles + manifest.json
 python -m proofreader.train.export_onnx \
   --yolo-pt src/assets/weights/yolo_v2.pt \
-  --embedder-ckpt src/assets/weights/embedder_mobilenetv4_conv_medium.pt \
-  --prototypes src/assets/weights/prototypes_mobilenetv4_conv_medium.npz \
-  --ocr-onnx src/assets/weights/ocr_rec_fp32.onnx \
+  --embedder-ckpt src/assets/weights/embedder_mobilenetv4_conv_small_160_gem_occ3.pt \
+  --prototypes src/assets/weights/prototypes_mobilenetv4_conv_small_160_gem_occ3.npz \
+  --ocr-fp32-ckpt src/assets/weights/ocr_svtr_v5_fp32.pt \
+  --ocr-qat-ckpt src/assets/weights/ocr_svtr_v5_qat.pt \
   --ocr-vocab src/assets/weights/ocr_vocab.txt \
-  --fusion-json src/assets/weights/fusion_config.json \
+  --fusion-json src/assets/weights/fusion_config_mobilenetv4_conv_small_160.json \
   --item-db src/assets/item_database.json \
-  --calib-images-dir src/proofreader/train/dataset/eval_cal/val/images \
+  --calib-images-dir src/proofreader/train/dataset/train/images \
   --calib-crops-dir src/proofreader/train/dataset/classification \
   --output-dir src/assets/release_v2
 
@@ -234,8 +235,8 @@ python -m unittest discover -s tests -v
 
 - **Inference Runtime:** ONNX Runtime (`TensorrtExecutionProvider`, `CUDAExecutionProvider`, `CoreMLExecutionProvider`, `DmlExecutionProvider`, `OpenVINOExecutionProvider`, `CPUExecutionProvider`)
 - **Detection:** YOLO26n (`640×640`)
-- **Visual Metric Learning:** MobileNetV4-Conv-Medium (`timm`) + Sub-Center ArcFace (`K=2`) + Post-Hoc Temperature Scaling
-- **Scene-Text Recognition:** PP-OCRv4-rec (`48×W`) with Masked Robux CTC Decoding & RapidFuzz Fusion
+- **Visual Metric Learning:** MobileNetV4-Conv-Small (`timm`, `160×160` GeM) + Sub-Center ArcFace (`K=3`) + Post-Hoc Temperature Scaling
+- **Scene-Text Recognition:** RobloxSVTR (`48×W` stride-2 CNN+SVTR, FP32/QAT -> FP16/`QOperator` INT8) with CatalogTrie CTC Beam Search & 7-Feature RapidFuzz Fusion
 - **Image Processing & Distribution:** OpenCV (`opencv-python-headless`), NumPy, SciPy (calibration), Playwright (synthetic emulator)
 
 ## 🤝 Contributing
