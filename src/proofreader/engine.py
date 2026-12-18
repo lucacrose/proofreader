@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
+import os
 from pathlib import Path
 import time
 from typing import Optional, Union
@@ -12,7 +14,7 @@ import numpy as np
 
 from .assets import AssetManager
 from .config import CANDIDATE_POOL_K, DEFAULT_CONF_THRESHOLD, DEFAULT_TOP_K, INTRA_PANEL_CONF_THRESHOLD
-from .pipeline.detector import ONNXDetector
+from .pipeline.detector import ONNXDetector, _letterbox
 from .pipeline.embedder import VisualEmbedder
 from .pipeline.fusion import FusionConfig, MultimodalFusion, VisualMatchResult
 from .pipeline.ocr import ONNXTextRecognizer, OCRTextResult
@@ -210,8 +212,28 @@ class TradeEngine:
             )
             self.provider = f"mixed({','.join(unique_provs)})"
         self.model_version = self.assets.model_version
+        self._executor: Optional[ThreadPoolExecutor] = None
         if warmup:
             self.warmup()
+
+    def _get_executor(self) -> ThreadPoolExecutor:
+        executor = getattr(self, "_executor", None)
+        if executor is None:
+            executor = ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4))
+            self._executor = executor
+        return executor
+
+    def close(self) -> None:
+        executor = getattr(self, "_executor", None)
+        if executor is not None:
+            executor.shutdown(wait=False)
+            self._executor = None
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def warmup(self) -> None:
         """Warm expected static/bucket shapes on GPU EPs to avoid first-call autotune spikes."""
@@ -523,16 +545,46 @@ class TradeEngine:
             return []
         k = self.default_top_k if top_k is None else top_k
         n = len(images)
+        detect_conf = min(conf_threshold, INTRA_PANEL_CONF_THRESHOLD)
 
         t_start = time.perf_counter()
-        t0 = time.perf_counter()
-        loaded = [load_image(img) for img in images]
-        preprocess_ms = ((time.perf_counter() - t0) * 1000.0) / n
+        use_fused_parallel = (
+            n >= 4
+            and isinstance(getattr(self.detector, "is_nhwc_uint8", None), bool)
+            and self.detector.is_nhwc_uint8
+        )
+        if use_fused_parallel:
+            dw, dh = self.detector.input_size
+            batch_canvas = np.empty((n, dh, dw, 3), dtype=np.uint8)
+            executor = self._get_executor()
 
-        detect_conf = min(conf_threshold, INTRA_PANEL_CONF_THRESHOLD)
-        t0 = time.perf_counter()
-        batch_dets = self.detector.detect_batch(loaded, conf_threshold=detect_conf)
-        detect_ms = ((time.perf_counter() - t0) * 1000.0) / n
+            def _decode_and_lb(idx: int, src: ImageInput):
+                img = load_image(src)
+                _, scale, pad_xy = _letterbox(img, (dw, dh), out=batch_canvas[idx])
+                return img, (scale, pad_xy)
+
+            t0 = time.perf_counter()
+            items_out = list(executor.map(_decode_and_lb, range(n), images))
+            preprocess_ms = ((time.perf_counter() - t0) * 1000.0) / n
+            loaded = [row[0] for row in items_out]
+            metas = [row[1] for row in items_out]
+
+            t0 = time.perf_counter()
+            batch_dets = self.detector.detect_preletterboxed_batch(
+                loaded, batch_canvas, metas, conf_threshold=detect_conf
+            )
+            detect_ms = ((time.perf_counter() - t0) * 1000.0) / n
+        else:
+            t0 = time.perf_counter()
+            if n >= 4:
+                loaded = list(self._get_executor().map(load_image, images))
+            else:
+                loaded = [load_image(img) for img in images]
+            preprocess_ms = ((time.perf_counter() - t0) * 1000.0) / n
+
+            t0 = time.perf_counter()
+            batch_dets = self.detector.detect_batch(loaded, conf_threshold=detect_conf)
+            detect_ms = ((time.perf_counter() - t0) * 1000.0) / n
 
         return self._run_stages_after_detection(
             images_np=loaded,

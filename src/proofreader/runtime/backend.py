@@ -150,10 +150,12 @@ class RuntimeBackend:
         device: str = "auto",
         precision: str = "auto",
         cache_dir: Optional[Path] = None,
+        cudnn_search: str = "HEURISTIC",
     ):
         self.device = device.lower().strip()
         self.precision = precision.lower().strip()
         self.cache_dir = cache_dir or get_cache_dir()
+        self.cudnn_search = cudnn_search.upper().strip() or "HEURISTIC"
         _check_conflicting_ort_installs()
         if self.device != "cpu":
             _prepare_gpu_dll_paths()
@@ -180,7 +182,7 @@ class RuntimeBackend:
             return opts
         if provider == "CUDAExecutionProvider":
             opts = {
-                "cudnn_conv_algo_search": "EXHAUSTIVE",
+                "cudnn_conv_algo_search": getattr(self, "cudnn_search", "HEURISTIC"),
                 "arena_extend_strategy": "kSameAsRequested",
                 "cudnn_conv_use_max_workspace": "1",
                 "do_copy_in_default_stream": True,
@@ -328,15 +330,30 @@ class RuntimeBackend:
 
 
 class IOBindingSession:
-    """Thin IOBinding wrapper reusing device allocations for GPU EPs with safe session.run fallback."""
+    """Persistent IOBinding wrapper reusing GPU inputs and host/GPU output buffers across calls."""
 
-    def __init__(self, session: ort.InferenceSession, provider: str):
+    _ORT_TYPE_TO_DTYPE: dict[str, Any] = {
+        "tensor(float)": np.float32,
+        "tensor(float16)": np.float16,
+        "tensor(int64)": np.int64,
+        "tensor(int32)": np.int32,
+        "tensor(uint8)": np.uint8,
+    }
+
+    def __init__(
+        self,
+        session: ort.InferenceSession,
+        provider: str,
+        *,
+        use_gpu_output: bool = False,
+    ):
         self.session = session
         self.provider = provider
+        self.use_gpu_output = bool(use_gpu_output)
         outputs = session.get_outputs() if hasattr(session, "get_outputs") else []
         inputs = session.get_inputs() if hasattr(session, "get_inputs") else []
         self.use_iobinding = (
-            provider == "CUDAExecutionProvider"
+            provider in ("CUDAExecutionProvider", "TensorrtExecutionProvider")
             and hasattr(session, "io_binding")
             and hasattr(ort, "OrtValue")
             and bool(outputs)
@@ -344,28 +361,87 @@ class IOBindingSession:
         )
         self._input_name = inputs[0].name if inputs else ""
         self._output_name = outputs[0].name if outputs else ""
-        self._dev_inputs: dict[tuple[tuple[int, ...], Any], Any] = {}
+        self._output_meta = outputs[0] if outputs else None
+        self._bindings: dict[tuple[tuple[int, ...], Any], tuple[Any, ...]] = {}
+
+    def _infer_static_output_spec(
+        self, input_shape: tuple[int, ...]
+    ) -> Optional[tuple[list[int], Any]]:
+        if self._output_meta is None:
+            return None
+        raw_shape = getattr(self._output_meta, "shape", None)
+        raw_type = str(getattr(self._output_meta, "type", ""))
+        out_dtype = self._ORT_TYPE_TO_DTYPE.get(raw_type)
+        if not raw_shape or out_dtype is None:
+            return None
+        out_shape: list[int] = []
+        for idx, dim in enumerate(raw_shape):
+            if isinstance(dim, int) and dim > 0:
+                out_shape.append(int(dim))
+            elif idx == 0:
+                out_shape.append(int(input_shape[0]))
+            else:
+                return None
+        return out_shape, out_dtype
 
     def run(self, feed_array: np.ndarray) -> np.ndarray:
         if not self.use_iobinding:
             return self.session.run(None, {self._input_name: feed_array})[0]
+        arr_in = feed_array if feed_array.flags["C_CONTIGUOUS"] else np.ascontiguousarray(feed_array)
         try:
-            key = (tuple(feed_array.shape), feed_array.dtype)
-            dev_in = self._dev_inputs.get(key)
-            if dev_in is None:
-                # Cap cached input buffers cleanly across discrete shape buckets
-                if len(self._dev_inputs) >= 16:
-                    self._dev_inputs.clear()
-                dev_in = ort.OrtValue.ortvalue_from_shape_and_type(
-                    list(feed_array.shape), feed_array.dtype, "cuda", 0
+            key = (tuple(arr_in.shape), arr_in.dtype)
+            entry = self._bindings.get(key)
+            if entry is not None:
+                mode, dev_in, out_buf, out_ov, iob = entry
+                dev_in.update_inplace(arr_in)
+                self.session.run_with_iobinding(iob)
+                if mode == "gpu":
+                    return out_ov.numpy()
+                return out_buf.copy()
+
+            if len(self._bindings) >= 32:
+                self._bindings.clear()
+
+            dev_in = ort.OrtValue.ortvalue_from_shape_and_type(
+                list(arr_in.shape), arr_in.dtype, "cuda", 0
+            )
+            dev_in.update_inplace(arr_in)
+
+            if self.use_gpu_output:
+                spec = self._infer_static_output_spec(tuple(arr_in.shape))
+                if spec is None:
+                    tmp_iob = self.session.io_binding()
+                    tmp_iob.bind_ortvalue_input(self._input_name, dev_in)
+                    tmp_iob.bind_output(self._output_name, "cpu")
+                    self.session.run_with_iobinding(tmp_iob)
+                    first_arr = tmp_iob.get_outputs()[0].numpy()
+                    out_shape, out_dtype = list(first_arr.shape), first_arr.dtype
+                else:
+                    out_shape, out_dtype = spec
+                dev_out = ort.OrtValue.ortvalue_from_shape_and_type(
+                    out_shape, out_dtype, "cuda", 0
                 )
-                self._dev_inputs[key] = dev_in
-            dev_in.update_inplace(feed_array)
-            iob = self.session.io_binding()
-            iob.bind_ortvalue_input(self._input_name, dev_in)
-            iob.bind_output(self._output_name, "cuda")
-            self.session.run_with_iobinding(iob)
-            return iob.get_outputs()[0].numpy()
+                piob = self.session.io_binding()
+                piob.bind_ortvalue_input(self._input_name, dev_in)
+                piob.bind_ortvalue_output(self._output_name, dev_out)
+                self._bindings[key] = ("gpu", dev_in, None, dev_out, piob)
+                self.session.run_with_iobinding(piob)
+                return dev_out.numpy()
+
+            # Discovery pass via direct host output binding, then cache reusable CPU host buffer
+            tmp_iob = self.session.io_binding()
+            tmp_iob.bind_ortvalue_input(self._input_name, dev_in)
+            tmp_iob.bind_output(self._output_name, "cpu")
+            self.session.run_with_iobinding(tmp_iob)
+            first_arr = tmp_iob.get_outputs()[0].numpy()
+            host_buf = np.empty(first_arr.shape, dtype=first_arr.dtype)
+            host_ov = ort.OrtValue.ortvalue_from_numpy(host_buf, "cpu", 0)
+            piob = self.session.io_binding()
+            piob.bind_ortvalue_input(self._input_name, dev_in)
+            piob.bind_ortvalue_output(self._output_name, host_ov)
+            self._bindings[key] = ("cpu", dev_in, host_buf, host_ov, piob)
+            return first_arr
         except Exception:
+            out = self.session.run(None, {self._input_name: arr_in})[0]
             self.use_iobinding = False
-            return self.session.run(None, {self._input_name: feed_array})[0]
+            return out

@@ -15,32 +15,39 @@ def _letterbox(
     image: np.ndarray,
     new_shape: tuple[int, int] = DETECTOR_INPUT_SIZE,
     color: tuple[int, int, int] = (114, 114, 114),
+    out: Optional[np.ndarray] = None,
 ) -> tuple[np.ndarray, float, tuple[float, float]]:
     h, w = image.shape[:2]
     target_w, target_h = new_shape
     scale = min(target_w / max(1, w), target_h / max(1, h))
-    new_w = int(round(w * scale))
-    new_h = int(round(h * scale))
+    new_w = max(1, min(target_w, int(round(w * scale))))
+    new_h = max(1, min(target_h, int(round(h * scale))))
 
     dw = (target_w - new_w) / 2.0
     dh = (target_h - new_h) / 2.0
+    top = max(0, min(target_h - new_h, int(round(dh - 0.1))))
+    left = max(0, min(target_w - new_w, int(round(dw - 0.1))))
 
-    if (w, h) != (new_w, new_h):
-        resized = cv2.resize(image, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+    if out is None or out.shape != (target_h, target_w, 3) or out.dtype != np.uint8:
+        canvas = np.empty((target_h, target_w, 3), dtype=np.uint8)
     else:
-        resized = image
+        canvas = out
 
-    top = int(round(dh - 0.1))
-    bottom = int(round(dh + 0.1))
-    left = int(round(dw - 0.1))
-    right = int(round(dw + 0.1))
-    padded = cv2.copyMakeBorder(
-        resized, top, bottom, left, right, cv2.BORDER_CONSTANT, value=color
-    )
-    # Guarantee exact output shape even on odd rounding
-    if padded.shape[0] != target_h or padded.shape[1] != target_w:
-        padded = cv2.resize(padded, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
-    return padded, scale, (left, top)
+    if top > 0:
+        canvas[:top, :, :] = color
+    if top + new_h < target_h:
+        canvas[top + new_h :, :, :] = color
+    if left > 0:
+        canvas[top : top + new_h, :left, :] = color
+    if left + new_w < target_w:
+        canvas[top : top + new_h, left + new_w :, :] = color
+
+    roi = canvas[top : top + new_h, left : left + new_w]
+    if (w, h) != (new_w, new_h):
+        cv2.resize(image, (new_w, new_h), dst=roi, interpolation=cv2.INTER_LINEAR)
+    else:
+        np.copyto(roi, image)
+    return canvas, scale, (left, top)
 
 
 class ONNXDetector:
@@ -56,11 +63,13 @@ class ONNXDetector:
         input_layout: Optional[str] = None,
     ):
         det_w, det_h = DETECTOR_INPUT_SIZE
+        use_cuda_graph = backend.selection.provider == "CUDAExecutionProvider"
         self.session, self.provider = backend.create_session(
             model_path,
             trt_shape_profile=((1, 3, det_h, det_w), (4, 3, det_h, det_w), (16, 3, det_h, det_w)),
             trt_input_name=input_name,
             trt_input_layout=input_layout,
+            enable_cuda_graph=use_cuda_graph,
         )
         self.input_meta = self.session.get_inputs()[0]
         self.input_name = self.input_meta.name
@@ -81,12 +90,28 @@ class ONNXDetector:
                 self.input_size = (int(shape[3]), int(shape[2]))
         self.class_names = class_names or CLASS_NAMES
         self.nms_iou_threshold = nms_iou_threshold
-        self._runner = IOBindingSession(self.session, self.provider)
+        self._runner = IOBindingSession(
+            self.session,
+            self.provider,
+            use_gpu_output=(use_cuda_graph and self.provider == "CUDAExecutionProvider"),
+        )
+        dw, dh = self.input_size
+        self._letterbox_batch = (
+            np.full((1, dh, dw, 3), 114, dtype=np.uint8) if self.is_nhwc_uint8 else None
+        )
 
     def _preprocess(self, image: np.ndarray) -> tuple[np.ndarray, float, tuple[float, float]]:
-        padded, scale, (pad_x, pad_y) = _letterbox(image, self.input_size)
         if self.is_nhwc_uint8:
+            buf = (
+                self._letterbox_batch[0]
+                if getattr(self, "_letterbox_batch", None) is not None
+                else None
+            )
+            padded, scale, (pad_x, pad_y) = _letterbox(image, self.input_size, out=buf)
+            if self._letterbox_batch is not None and padded is self._letterbox_batch[0]:
+                return self._letterbox_batch, scale, (pad_x, pad_y)
             return np.ascontiguousarray(padded[np.newaxis, ...]), scale, (pad_x, pad_y)
+        padded, scale, (pad_x, pad_y) = _letterbox(image, self.input_size)
         rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
         chw = np.transpose(rgb, (2, 0, 1))
         tensor = (chw.astype(np.float32) / 255.0)[np.newaxis, ...]
@@ -200,6 +225,51 @@ class ONNXDetector:
             output[0], orig_w, orig_h, scale, pad_x, pad_y, conf_threshold
         )
 
+    def detect_preletterboxed_batch(
+        self,
+        images: list[np.ndarray],
+        batch_canvas: np.ndarray,
+        metas: list[tuple[float, tuple[float, float]]],
+        conf_threshold: float = DEFAULT_CONF_THRESHOLD,
+    ) -> list[list[Detection]]:
+        """Run batched detection directly from a pre-allocated NHWC uint8 letterbox canvas."""
+        if not images:
+            return []
+        if len(images) == 1 or self.provider == "CUDAExecutionProvider":
+            results: list[list[Detection]] = []
+            for idx, (img, (scale, (pad_x, pad_y))) in enumerate(zip(images, metas)):
+                oh, ow = img.shape[:2]
+                out = self._runner.run(batch_canvas[idx : idx + 1])[0]
+                results.append(
+                    self._postprocess_single(out, ow, oh, scale, pad_x, pad_y, conf_threshold)
+                )
+            return results
+
+        max_batch = 16
+        results = []
+        for start in range(0, len(images), max_batch):
+            sub_images = images[start : start + max_batch]
+            sub_metas = metas[start : start + max_batch]
+            sub_tensor = batch_canvas[start : start + len(sub_images)]
+            orig_b = len(sub_images)
+            try:
+                outputs = self._runner.run(sub_tensor)[:orig_b]
+                for idx, (img, (scale, (pad_x, pad_y))) in enumerate(zip(sub_images, sub_metas)):
+                    oh, ow = img.shape[:2]
+                    results.append(
+                        self._postprocess_single(
+                            outputs[idx], ow, oh, scale, pad_x, pad_y, conf_threshold
+                        )
+                    )
+            except Exception:
+                for idx, (img, (scale, (pad_x, pad_y))) in enumerate(zip(sub_images, sub_metas)):
+                    oh, ow = img.shape[:2]
+                    out = self._runner.run(batch_canvas[start + idx : start + idx + 1])[0]
+                    results.append(
+                        self._postprocess_single(out, ow, oh, scale, pad_x, pad_y, conf_threshold)
+                    )
+        return results
+
     def detect_batch(
         self,
         images: list[np.ndarray],
@@ -210,6 +280,17 @@ class ONNXDetector:
         # ORT CUDA EP invalidates cuDNN plans when batch changes, so keep CUDA fixed at B=1.
         if len(images) == 1 or self.provider == "CUDAExecutionProvider":
             return [self.detect(img, conf_threshold=conf_threshold) for img in images]
+
+        if self.is_nhwc_uint8:
+            dw, dh = self.input_size
+            batch_canvas = np.empty((len(images), dh, dw, 3), dtype=np.uint8)
+            metas: list[tuple[float, tuple[float, float]]] = []
+            for idx, img in enumerate(images):
+                _, scale, pad_xy = _letterbox(img, (dw, dh), out=batch_canvas[idx])
+                metas.append((scale, pad_xy))
+            return self.detect_preletterboxed_batch(
+                images, batch_canvas, metas, conf_threshold=conf_threshold
+            )
 
         prepped = [self._preprocess(img) for img in images]
         max_batch = 16

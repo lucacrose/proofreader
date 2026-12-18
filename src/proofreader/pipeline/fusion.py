@@ -157,9 +157,9 @@ class MultimodalFusion:
         full_base, prefix_score = MultimodalFusion._score_ocr_components(cleaned_ocr, is_truncated, cand_proc)
         return max(full_base, prefix_score)
 
-    def _trigram_shortlist(self, cleaned_ocr: str, pre_k: int) -> list[str]:
+    def _trigram_shortlist(self, cleaned_ocr: str, pre_k: int) -> list[int]:
         if len(cleaned_ocr) < 3 or len(self.item_names) <= pre_k:
-            return self.item_names
+            return list(range(len(self.item_names)))
         padded = f"  {cleaned_ocr}  "
         grams = {padded[i : i + 3] for i in range(max(0, len(padded) - 2))}
         counts: dict[int, int] = {}
@@ -167,9 +167,9 @@ class MultimodalFusion:
             for idx in self._trigram_index.get(g, ()):
                 counts[idx] = counts.get(idx, 0) + 1
         if len(counts) < 8:
-            return self.item_names
+            return list(range(len(self.item_names)))
         ranked = sorted(counts.items(), key=lambda kv: kv[1], reverse=True)[:pre_k]
-        return [self.item_names[idx] for idx, _ in ranked]
+        return [idx for idx, _ in ranked]
 
     def ocr_top_k(self, raw_text: str, limit: int = CANDIDATE_POOL_K) -> list[tuple[int, float]]:
         cleaned = raw_text.strip()
@@ -183,18 +183,20 @@ class MultimodalFusion:
             scores_by_id[iid] = 1.0
 
         pre_k = max(64, limit * 2)
-        shortlist = self._trigram_shortlist(cleaned_proc, pre_k=pre_k)
-        # Keep top limit with RapidFuzz on trigram shortlist (and apply prefix rescue on shortlist)
-        extract_limit = max(limit, min(len(shortlist), pre_k)) if is_truncated else limit
+        shortlist_idxs = self._trigram_shortlist(cleaned_proc, pre_k=pre_k)
+        shortlist_norms = [self._norm_names[idx] for idx in shortlist_idxs]
+        # Score pre-normalized shortlist directly with processor=None (avoids double default_process)
+        extract_limit = max(limit, min(len(shortlist_idxs), pre_k)) if is_truncated else limit
         matches = process.extract(
             cleaned_proc,
-            shortlist,
+            shortlist_norms,
             scorer=fuzz.QRatio,
-            processor=utils.default_process,
+            processor=None,
             limit=extract_limit,
         )
-        for name, _score, _ in matches:
-            cand_proc = utils.default_process(name)
+        for cand_proc, _score, pos in matches:
+            orig_idx = shortlist_idxs[pos]
+            name = self.item_names[orig_idx]
             norm_score = self._score_ocr_against_name(cleaned_proc, is_truncated, cand_proc)
             for iid in self.name_to_ids.get(name.lower().strip(), []):
                 scores_by_id[iid] = max(scores_by_id.get(iid, 0.0), norm_score)

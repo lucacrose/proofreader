@@ -953,6 +953,179 @@ class TestSubcenterEmbedderAndBatchEngine(unittest.TestCase):
         self.assertNotEqual(pred.decision_source, "visual_fastpath")
         self.assertEqual(pred.id, 101)
 
+    def test_iobinding_session_reuse_and_buffer_immutability(self):
+        from types import SimpleNamespace
+        from proofreader.runtime import backend as backend_mod
+        from proofreader.runtime.backend import IOBindingSession
+
+        class _FakeOrtValue:
+            def __init__(self, arr):
+                self._arr = arr
+
+            @classmethod
+            def ortvalue_from_shape_and_type(cls, shape, dtype, _dev, _id):
+                return cls(np.zeros(shape, dtype=dtype))
+
+            @classmethod
+            def ortvalue_from_numpy(cls, arr, _dev, _id):
+                return cls(arr)
+
+            def update_inplace(self, arr):
+                self._arr[...] = arr
+
+            def numpy(self):
+                return self._arr.copy()
+
+        class _FakeIOBinding:
+            def __init__(self):
+                self.in_ov = None
+                self.out_ov = None
+                self.out_dev = None
+
+            def bind_ortvalue_input(self, _name, ov):
+                self.in_ov = ov
+
+            def bind_ortvalue_output(self, _name, ov):
+                self.out_ov = ov
+
+            def bind_output(self, _name, dev):
+                self.out_dev = dev
+
+            def get_outputs(self):
+                return [self.out_ov]
+
+        class _FakeSession:
+            def __init__(self):
+                self.bind_creates = 0
+                self.run_iob_calls = 0
+
+            def get_inputs(self):
+                return [SimpleNamespace(name="images", type="tensor(uint8)", shape=["batch", 4, 4, 3])]
+
+            def get_outputs(self):
+                return [SimpleNamespace(name="output0", type="tensor(float)", shape=["batch", 2])]
+
+            def io_binding(self):
+                self.bind_creates += 1
+                return _FakeIOBinding()
+
+            def run_with_iobinding(self, iob):
+                self.run_iob_calls += 1
+                val = np.sum(iob.in_ov._arr, axis=(1, 2, 3), dtype=np.float32)
+                out = np.stack([val, val + 1.0], axis=1)
+                if iob.out_ov is not None:
+                    iob.out_ov._arr[...] = out
+                else:
+                    iob.out_ov = _FakeOrtValue(out)
+
+        with patch.object(backend_mod.ort, "OrtValue", _FakeOrtValue):
+            # 1) TensorRT host-buffer reuse + immutability guard
+            sess_trt = _FakeSession()
+            runner_trt = IOBindingSession(sess_trt, "TensorrtExecutionProvider")
+            self.assertTrue(runner_trt.use_iobinding)
+            x1 = np.ones((1, 4, 4, 3), dtype=np.uint8)
+            x2 = np.full((1, 4, 4, 3), 2, dtype=np.uint8)
+            y1 = runner_trt.run(x1)
+            np.testing.assert_allclose(y1, [[48.0, 49.0]])
+            y1[:] = -999.0  # Caller mutation must NOT poison cached host output buffer
+            y2 = runner_trt.run(x2)
+            np.testing.assert_allclose(y2, [[96.0, 97.0]])
+            self.assertEqual(sess_trt.bind_creates, 2)  # tmp discovery + 1 cached persistent binding
+            runner_trt.run(x1)
+            self.assertEqual(sess_trt.bind_creates, 2)  # Persistent binding reused
+
+            # 2) CUDA Graph GPU-output pre-allocation without extra discovery pass
+            sess_cg = _FakeSession()
+            runner_cg = IOBindingSession(sess_cg, "CUDAExecutionProvider", use_gpu_output=True)
+            y_cg1 = runner_cg.run(x1)
+            y_cg1[:] = -1.0
+            y_cg2 = runner_cg.run(x2)
+            np.testing.assert_allclose(y_cg2, [[96.0, 97.0]])
+            self.assertEqual(sess_cg.bind_creates, 1)
+
+    def test_parallel_letterbox_parity_and_robux_greedy_skip(self):
+        from types import SimpleNamespace
+        from proofreader.pipeline.detector import _letterbox
+        from proofreader.pipeline.resolver import SpatialResolver
+
+        # In-place letterbox canvas matches standard letterbox exactly across aspect ratios
+        canvas = np.empty((640, 640, 3), dtype=np.uint8)
+        for shape in ((480, 1280, 3), (1080, 600, 3), (640, 640, 3)):
+            rng_img = np.random.default_rng(7).integers(0, 255, shape, dtype=np.uint8)
+            expected, s1, p1 = _letterbox(rng_img, (640, 640))
+            actual, s2, p2 = _letterbox(rng_img, (640, 640), out=canvas)
+            self.assertEqual(s1, s2)
+            self.assertEqual(p1, p2)
+            np.testing.assert_array_equal(actual, expected)
+
+        # High-confidence valid Robux greedy decode skips beam search cleanly
+        vocab_path = Path("src/assets/weights/ocr_vocab.txt")
+        if not vocab_path.exists():
+            vocab_path = Path("src/assets/release_v2/ocr_vocab.txt")
+        rec = ONNXTextRecognizer.__new__(ONNXTextRecognizer)
+        rec.vocab = ["<blank>", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ","]
+        rec.robux_allowed_mask = np.ones(len(rec.vocab), dtype=bool)
+        rec.use_beam_search = True
+        probs = np.zeros((4, len(rec.vocab)), dtype=np.float32)
+        probs[0, 2] = 0.99  # '1'
+        probs[1, 0] = 0.99  # <blank>
+        probs[2, 11] = 0.98  # ','
+        probs[3, 1] = 0.99  # '0' -> Wait '1,0' invalid -> test '1,250'
+        probs2 = np.zeros((6, len(rec.vocab)), dtype=np.float32)
+        for t, tid in enumerate((2, 11, 3, 6, 1)):
+            probs2[t, tid] = 0.99
+        probs2[5, 0] = 0.99
+        with patch.object(rec, "_beam_search_robux", side_effect=AssertionError("Should skip beam")):
+            out_r = rec._decode_ctc(probs2, masked_robux=True)
+        self.assertEqual(out_r.text, "1,250")
+
+        # analyze_batch parallel n>=4 NHWC path matches single-image analyze()
+        eng = TradeEngine.__new__(TradeEngine)
+        eng.default_top_k = 3
+        eng.model_version = "2.0.0"
+        eng.provider = "TensorrtExecutionProvider"
+        eng._executor = None
+        eng.resolver = SpatialResolver()
+        eng.fusion = MultimodalFusion(
+            item_db=[{"id": 101, "name": "Domino Crown"}],
+            id_to_index={101: 0},
+            config=FusionConfig(),
+        )
+
+        class _FakeDet:
+            is_nhwc_uint8 = True
+            input_size = (640, 640)
+            provider = "TensorrtExecutionProvider"
+
+            def _det_for(self, img):
+                return [
+                    Detection(0, "item_card", 0.95, (10, 50, 150, 250), (0.01, 0.08, 0.2, 0.4)),
+                    Detection(1, "item_thumb", 0.95, (20, 60, 140, 180), (0.02, 0.1, 0.18, 0.3)),
+                    Detection(2, "item_name", 0.90, (20, 185, 140, 230), (0.02, 0.3, 0.18, 0.38)),
+                ]
+
+            def detect(self, img, conf_threshold=0.25):
+                return self._det_for(img)
+
+            def detect_preletterboxed_batch(self, images, canvas_b, metas, conf_threshold=0.25):
+                self.last_canvas_shape = canvas_b.shape
+                return [self._det_for(im) for im in images]
+
+        eng.detector = _FakeDet()
+        eng.embedder = SimpleNamespace(
+            match_crops=lambda crops, **kw: [VisualMatchResult([101], [0.99], [0.91], 0.95) for _ in crops]
+        )
+        eng.ocr = SimpleNamespace(
+            recognize_batch=lambda n, r: ([], []),
+            parse_robux_int=ONNXTextRecognizer.parse_robux_int,
+        )
+        imgs = [np.full((600, 800, 3), i * 10, dtype=np.uint8) for i in range(5)]
+        single_ids = [eng.analyze(im).outgoing.items[0].id for im in imgs]
+        batch_preds = eng.analyze_batch(imgs)
+        eng.close()
+        self.assertEqual(eng.detector.last_canvas_shape, (5, 640, 640, 3))
+        self.assertEqual([p.outgoing.items[0].id for p in batch_preds], single_ids)
+
 
 if __name__ == "__main__":
     unittest.main()

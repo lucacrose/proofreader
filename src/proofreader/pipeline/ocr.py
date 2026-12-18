@@ -723,6 +723,43 @@ class ONNXTextRecognizer:
         beam_enabled = bool(getattr(self, "use_beam_search", False)) if use_beam is None else bool(use_beam)
 
         if masked_robux and beam_enabled:
+            vocab_dim = raw_probs.shape[-1]
+            mask = self.robux_allowed_mask[:vocab_dim]
+            pred_ids = np.argmax(np.where(mask[None, :], raw_probs, -1.0), axis=-1)
+            prev = 0
+            r_chars: list[str] = []
+            r_confs: list[float] = []
+            state: tuple[str, int] = ("INIT", 0)
+            dfa_ok = True
+            for t, tid_raw in enumerate(pred_ids):
+                tid = int(tid_raw)
+                if tid != 0 and tid != prev and tid < len(self.vocab):
+                    ch = self.vocab[tid]
+                    step = self._robux_dfa_step(state, ch)
+                    if step is None or step[1] < 0.0:
+                        dfa_ok = False
+                        break
+                    state = step[0]
+                    r_chars.append(ch)
+                    r_confs.append(float(raw_probs[t, tid]))
+                prev = tid
+            if (
+                dfa_ok
+                and r_confs
+                and min(r_confs) >= 0.96
+                and (
+                    state[0] in ("ZERO", "HEAD", "NOCOMMA")
+                    or (state[0] == "GROUP" and state[1] == 3)
+                )
+            ):
+                g_robux = "".join(r_chars)
+                return OCRTextResult(
+                    text=g_robux,
+                    confidence=self._geom_confidence(r_confs),
+                    char_confidences=r_confs,
+                    hypotheses=[(g_robux, 1.0)],
+                )
+
             robux_cands = self._beam_search_robux(raw_probs, beam_width=8)
             if robux_cands:
                 best_txt, _, best_confs = robux_cands[0]
@@ -754,7 +791,9 @@ class ONNXTextRecognizer:
             # Fastpath exact catalog matches or uniformly crisp greedy outputs
             in_exact = trie is not None and g_text.lower() in trie.exact_lower
             min_char_conf = min(g_confs) if g_confs else 0.0
-            if len(g_text) >= 4 and (in_exact or (g_geom >= 0.90 and min_char_conf >= 0.80)):
+            if (in_exact and min_char_conf >= 0.94) or (
+                len(g_text) >= 4 and (in_exact or (g_geom >= 0.90 and min_char_conf >= 0.80))
+            ):
                 return OCRTextResult(
                     text=g_text,
                     confidence=g_geom,
