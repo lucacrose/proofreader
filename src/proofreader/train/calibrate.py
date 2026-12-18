@@ -9,6 +9,7 @@ from typing import Any, Optional
 
 import cv2
 import numpy as np
+from rapidfuzz import fuzz, utils
 from scipy.optimize import minimize
 
 _SRC_DIR = Path(__file__).resolve().parent.parent.parent
@@ -125,39 +126,42 @@ def tune_fastpath_thresholds(
 def fit_fusion_weights(
     pool_features: list[np.ndarray],
     pool_gt_pos: list[int],
-    l2_reg: float = 1e-2,
+    l2_reg: float = 1e-4,
 ) -> tuple[list[float], float, dict[str, float]]:
     """Fit multimodal candidate-pool logistic weights minimizing NLL via L-BFGS-B."""
     if not pool_features:
-        return [1.0, 2.5, 4.5, 0.25, 0.25], 0.0, {"num_items": 0}
+        return [1.0, 2.5, 4.5], 0.0, {"num_items": 0}
 
-    def loss_fn(params: np.ndarray) -> float:
-        w = params[:5]
-        # Note: bias cancels across softmax candidates, keep small reg
+    def _pool_nll(w: np.ndarray) -> float:
         total_nll = 0.0
         for feats, gt_pos in zip(pool_features, pool_gt_pos):
             logits = feats @ w
             shifted = logits - np.max(logits)
             lse = float(np.log(np.sum(np.exp(shifted))))
             total_nll += lse - float(shifted[gt_pos])
-        mean_nll = total_nll / len(pool_features)
-        return mean_nll + l2_reg * float(np.sum(w * w))
+        return total_nll / len(pool_features)
 
-    x0 = np.array([1.0, 2.5, 4.5, 0.25, 0.25], dtype=np.float64)
-    bounds = [(0.0, 10.0), (0.0, 20.0), (0.0, 20.0), (-5.0, 5.0), (-5.0, 5.0)]
+    def loss_fn(params: np.ndarray) -> float:
+        w = params[:3]
+        return _pool_nll(w) + l2_reg * float(np.sum(w * w))
+
+    x0 = np.array([1.0, 2.5, 4.5], dtype=np.float64)
+    bounds = [(0.0, 10.0), (0.0, 20.0), (0.0, 20.0)]
     res = minimize(loss_fn, x0=x0, method="L-BFGS-B", bounds=bounds)
-    w_star = [float(v) for v in res.x]
+    w_star = [float(v) for v in res.x[:3]]
 
     hits_before = 0
     hits_after = 0
     for feats, gt_pos in zip(pool_features, pool_gt_pos):
         if int(np.argmax(feats @ x0)) == gt_pos:
             hits_before += 1
-        if int(np.argmax(feats @ res.x)) == gt_pos:
+        if int(np.argmax(feats @ res.x[:3])) == gt_pos:
             hits_after += 1
 
     return w_star, 0.0, {
         "num_items": len(pool_features),
+        "nll_before": _pool_nll(x0),
+        "nll_after": _pool_nll(res.x[:3]),
         "pool_top1_before": hits_before / len(pool_features),
         "pool_top1_after": hits_after / len(pool_features),
     }
@@ -311,6 +315,7 @@ def calibrate_pipeline(
 
         ocr_map: dict[int, float] = {}
         ocr_conf = float(ocr_res.confidence) if ocr_res else 0.0
+        cleaned_ocr = utils.default_process(ocr_res.text) if (has_name and ocr_res is not None) else ""
         if has_name and ocr_res is not None:
             for cid, score in fusion.ocr_top_k(ocr_res.text, limit=CANDIDATE_POOL_K):
                 ocr_map[cid] = score
@@ -330,14 +335,19 @@ def calibrate_pipeline(
                 if b_idx is not None:
                     v_prob = float(full_probs[b_idx])
                     v_cos = float(full_cos[b_idx])
+
+            o_score = ocr_map.get(cid)
+            if o_score is None and has_name and cleaned_ocr:
+                cand_proc = fusion.proc_name_by_id.get(cid, "")
+                if cand_proc:
+                    o_score = float(fuzz.WRatio(cleaned_ocr, cand_proc)) / 100.0
+
             feats_rows.append(
                 MultimodalFusion.build_feature_vector(
                     visual_prob=v_prob,
                     visual_cosine=v_cos,
-                    ocr_score=ocr_map.get(cid),
+                    ocr_score=o_score,
                     ocr_conf=ocr_conf,
-                    has_thumb=has_thumb,
-                    has_name=has_name,
                     num_classes=len(embedder.item_ids),
                 )
             )

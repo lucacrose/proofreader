@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Optional
 
 import numpy as np
-from rapidfuzz import process, utils
+from rapidfuzz import fuzz, process, utils
 
 from ..config import (
     CANDIDATE_POOL_K,
@@ -29,9 +29,8 @@ class FusionConfig:
     min_acceptance_confidence: float = MIN_ACCEPTANCE_CONFIDENCE
     ood_cosine_threshold: float = OOD_COSINE_THRESHOLD
     ood_ocr_threshold: float = OOD_OCR_THRESHOLD
-    ood_logit: float = -2.0
-    # Weights for [log(P_vis + eps), c_i, r_i * p_ocr, I[has_thumb], I[has_name]]
-    weights: list[float] = field(default_factory=lambda: [1.0, 2.5, 4.5, 0.25, 0.25])
+    # Weights for [log(max(p_vis, eps)), c_vis, r_ocr * p_ocr]
+    weights: list[float] = field(default_factory=lambda: [1.0, 2.5, 4.5])
     bias: float = 0.0
 
     @classmethod
@@ -39,6 +38,8 @@ class FusionConfig:
         if not path.exists():
             return cls()
         data = json.loads(path.read_text(encoding="utf-8"))
+        raw_weights = [float(w) for w in data.get("weights", [1.0, 2.5, 4.5])]
+        weights = raw_weights[:3] if len(raw_weights) >= 3 else [1.0, 2.5, 4.5]
         return cls(
             fastpath_prob=float(data.get("fastpath_prob", FASTPATH_PROB_THRESHOLD)),
             fastpath_cosine=float(data.get("fastpath_cosine", FASTPATH_COSINE_THRESHOLD)),
@@ -48,8 +49,7 @@ class FusionConfig:
             ),
             ood_cosine_threshold=float(data.get("ood_cosine_threshold", OOD_COSINE_THRESHOLD)),
             ood_ocr_threshold=float(data.get("ood_ocr_threshold", OOD_OCR_THRESHOLD)),
-            ood_logit=float(data.get("ood_logit", -2.0)),
-            weights=[float(w) for w in data.get("weights", [1.0, 2.5, 4.5, 0.25, 0.25])],
+            weights=weights,
             bias=float(data.get("bias", 0.0)),
         )
 
@@ -62,8 +62,7 @@ class FusionConfig:
             "min_acceptance_confidence": self.min_acceptance_confidence,
             "ood_cosine_threshold": self.ood_cosine_threshold,
             "ood_ocr_threshold": self.ood_ocr_threshold,
-            "ood_logit": self.ood_logit,
-            "weights": self.weights,
+            "weights": self.weights[:3],
             "bias": self.bias,
         }
         path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -92,6 +91,9 @@ class MultimodalFusion:
         self.id_to_index = id_to_index
         self.num_classes = max(1, len(id_to_index))
         self.id_to_name = {int(item["id"]): str(item["name"]) for item in item_db}
+        self.proc_name_by_id = {
+            int(item["id"]): utils.default_process(str(item["name"])) for item in item_db
+        }
         self.name_to_ids: dict[str, list[int]] = {}
         self.item_names: list[str] = []
         for item in item_db:
@@ -139,8 +141,6 @@ class MultimodalFusion:
         visual_cosine: Optional[float],
         ocr_score: Optional[float],
         ocr_conf: float,
-        has_thumb: bool,
-        has_name: bool,
         num_classes: int,
     ) -> list[float]:
         eps = 1e-6
@@ -148,11 +148,9 @@ class MultimodalFusion:
         c_vis = visual_cosine if visual_cosine is not None else 0.0
         r_ocr = (ocr_score or 0.0) * max(0.0, min(1.0, ocr_conf))
         return [
-            math.log(max(p_vis, eps) + eps),
+            math.log(max(p_vis, eps)),
             float(c_vis),
             float(r_ocr),
-            1.0 if has_thumb else 0.0,
-            1.0 if has_name else 0.0,
         ]
 
     def fuse_item(
@@ -231,7 +229,8 @@ class MultimodalFusion:
             )
 
         p_ocr = float(ocr_confidence) if ocr_confidence is not None else 0.0
-        w = np.asarray(self.config.weights, dtype=np.float64)
+        cleaned_ocr = utils.default_process(ocr_raw_text) if (has_name and ocr_raw_text) else ""
+        w = np.asarray(self.config.weights[:3], dtype=np.float64)
         b = float(self.config.bias)
 
         cand_entries: list[tuple[float, int, Optional[float], Optional[float], Optional[float]]] = []
@@ -250,6 +249,11 @@ class MultimodalFusion:
                     v_cos = float(visual.full_cosines[bank_idx])
 
             o_score = ocr_map.get(cid)
+            if o_score is None and has_name and cleaned_ocr:
+                cand_proc = self.proc_name_by_id.get(cid, "")
+                if cand_proc:
+                    o_score = float(fuzz.WRatio(cleaned_ocr, cand_proc)) / 100.0
+
             if v_cos is not None:
                 max_cos = max(max_cos, v_cos)
             if o_score is not None:
@@ -261,8 +265,6 @@ class MultimodalFusion:
                     visual_cosine=v_cos,
                     ocr_score=o_score,
                     ocr_conf=p_ocr,
-                    has_thumb=has_thumb,
-                    has_name=has_name,
                     num_classes=self.num_classes,
                 ),
                 dtype=np.float64,
@@ -270,21 +272,30 @@ class MultimodalFusion:
             logit = float(np.dot(w, feats) + b)
             cand_entries.append((logit, cid, v_prob, v_cos, o_score))
 
-        # Explicit out-of-distribution residual when both visual cosine and OCR similarity are weak
+        # Normalize strictly over candidates; scale down confidence cleanly when out-of-distribution
         include_ood = (
             (not has_thumb or max_cos < self.config.ood_cosine_threshold)
             and (not has_name or max_ocr < self.config.ood_ocr_threshold)
         )
 
         logits = np.asarray([row[0] for row in cand_entries], dtype=np.float64)
-        if include_ood:
-            logits_with_ood = np.append(logits, self.config.ood_logit)
-        else:
-            logits_with_ood = logits
-
-        logits_shifted = logits_with_ood - np.max(logits_with_ood)
+        logits_shifted = logits - np.max(logits)
         exp_vals = np.exp(logits_shifted)
         probs = exp_vals / np.sum(exp_vals)
+
+        if include_ood:
+            cos_ratio = (
+                max(0.0, max_cos) / max(1e-6, self.config.ood_cosine_threshold)
+                if has_thumb
+                else 0.0
+            )
+            ocr_ratio = (
+                max(0.0, max_ocr) / max(1e-6, self.config.ood_ocr_threshold)
+                if has_name
+                else 0.0
+            )
+            ood_scale = max(0.0, min(1.0, max(cos_ratio, ocr_ratio)))
+            probs = probs * ood_scale
 
         paired = [
             (float(probs[idx]), cid, v_prob, v_cos, o_score)
@@ -305,14 +316,13 @@ class MultimodalFusion:
         ]
 
         top_conf = candidates[0].confidence if candidates else 0.0
-        ood_prob = float(probs[-1]) if include_ood else 0.0
-        if top_conf < self.config.min_acceptance_confidence or (include_ood and ood_prob > top_conf):
+        if include_ood or top_conf < self.config.min_acceptance_confidence:
             source: DecisionSource = "unresolved"
-        elif has_thumb and ocr_map:
+        elif has_thumb and (ocr_map or (has_name and ocr_triggered)):
             source = "multimodal_fusion"
         elif has_thumb:
             source = "visual_only"
-        elif ocr_map:
+        elif ocr_map or (has_name and ocr_triggered):
             source = "ocr_only"
         else:
             source = "unresolved"

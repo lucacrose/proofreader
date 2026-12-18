@@ -19,14 +19,14 @@ class OCRTextResult:
     char_confidences: list[float]
 
 
-def _load_vocab(vocab_path: Path) -> list[str]:
+def _load_vocab(vocab_path: Path, vocab_dim: Optional[int] = None) -> list[str]:
     raw_lines = vocab_path.read_text(encoding="utf-8").splitlines()
     vocab = ["<blank>"] + raw_lines
     if not raw_lines or raw_lines[-1] != " ":
         vocab.append(" ")
-    else:
-        # PaddleOCR English PP-OCRv4 models allocate output dim = 1 (blank) + 95 chars + 1 (trailing space)
-        vocab.append(" ")
+    if vocab_dim is not None:
+        while len(vocab) < vocab_dim:
+            vocab.append(" ")
     return vocab
 
 
@@ -98,6 +98,7 @@ class ONNXTextRecognizer:
         vocab_path: Path,
         backend: RuntimeBackend,
         width_bucket_step: int = 32,
+        input_name: str = "x",
     ):
         self.session, self.provider = backend.create_session(
             model_path,
@@ -106,15 +107,21 @@ class ONNXTextRecognizer:
                 (4, 3, OCR_INPUT_HEIGHT, 160),
                 (32, 3, OCR_INPUT_HEIGHT, OCR_MAX_WIDTH),
             ),
+            trt_input_name=input_name,
         )
         self.input_meta = self.session.get_inputs()[0]
         self.input_name = self.input_meta.name
         self.input_dtype = np.float16 if "float16" in self.input_meta.type else np.float32
-        self.vocab = _load_vocab(vocab_path)
         self.width_bucket_step = width_bucket_step
 
         output_shape = self.session.get_outputs()[0].shape
-        vocab_dim = int(output_shape[-1]) if output_shape and isinstance(output_shape[-1], int) else len(self.vocab)
+        raw_vocab = _load_vocab(vocab_path)
+        vocab_dim = (
+            int(output_shape[-1])
+            if output_shape and isinstance(output_shape[-1], int)
+            else len(raw_vocab)
+        )
+        self.vocab = _load_vocab(vocab_path, vocab_dim=vocab_dim)
         self.robux_allowed_mask = np.zeros(vocab_dim, dtype=bool)
         self.robux_allowed_mask[0] = True  # CTC blank
         for idx, ch in enumerate(self.vocab):
@@ -159,7 +166,11 @@ class ONNXTextRecognizer:
                 for _, img in sub_bucket:
                     pad_r = bucket_w - img.shape[1]
                     if pad_r > 0:
-                        img = cv2.copyMakeBorder(img, 0, 0, 0, pad_r, cv2.BORDER_REPLICATE)
+                        edge_strip = img[:, -min(2, img.shape[1]) :, :]
+                        pad_color = tuple(int(v) for v in np.median(edge_strip.reshape(-1, 3), axis=0))
+                        img = cv2.copyMakeBorder(
+                            img, 0, 0, 0, pad_r, cv2.BORDER_CONSTANT, value=pad_color
+                        )
                     normed = (img.astype(np.float32) / 255.0 - 0.5) / 0.5
                     batch_imgs.append(np.transpose(normed, (2, 0, 1)))
 
@@ -184,18 +195,18 @@ class ONNXTextRecognizer:
         # Handle either probability outputs (rows sum ~1) or raw logits
         row_sum = float(np.sum(timestep_scores[0])) if len(timestep_scores) > 0 else 1.0
         if abs(row_sum - 1.0) > 0.05 or np.min(timestep_scores) < 0.0:
-            probs = _softmax(timestep_scores)
+            raw_probs = _softmax(timestep_scores)
         else:
-            probs = timestep_scores
+            raw_probs = timestep_scores
 
         if masked_robux:
-            vocab_dim = probs.shape[-1]
+            vocab_dim = raw_probs.shape[-1]
             mask = self.robux_allowed_mask[:vocab_dim]
-            probs = np.where(mask[None, :], probs, 0.0)
-            denom = np.maximum(np.sum(probs, axis=-1, keepdims=True), 1e-12)
-            probs = probs / denom
+            selection_scores = np.where(mask[None, :], raw_probs, -1.0)
+            pred_ids = np.argmax(selection_scores, axis=-1)
+        else:
+            pred_ids = np.argmax(raw_probs, axis=-1)
 
-        pred_ids = np.argmax(probs, axis=-1)
         prev = 0
         chars: list[str] = []
         char_confs: list[float] = []
@@ -203,7 +214,7 @@ class ONNXTextRecognizer:
             tid = int(tid_raw)
             if tid != 0 and tid != prev and tid < len(self.vocab):
                 chars.append(self.vocab[tid])
-                char_confs.append(float(probs[t, tid]))
+                char_confs.append(float(raw_probs[t, tid]))
             prev = tid
 
         text = "".join(chars).strip()
