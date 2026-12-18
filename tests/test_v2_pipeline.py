@@ -824,6 +824,60 @@ class TestSubcenterEmbedderAndBatchEngine(unittest.TestCase):
         self.assertEqual(matches[0][0], 9999)
         self.assertGreaterEqual(matches[0][1], 0.92)
 
+    def test_ycrcb_contrast_stretch_preserves_chroma(self):
+        from proofreader.pipeline.ocr import _maybe_stretch_contrast
+
+        # Dark gray glyph on crimson red panel: YCrCb stretch must preserve red hue without clipping G to 0
+        bgr = np.full((24, 60, 3), (50, 35, 180), dtype=np.uint8)
+        bgr[6:18, 15:45] = (45, 45, 48)
+        stretched = _maybe_stretch_contrast(bgr)
+        # Background pixels must remain cleanly distinct from dark glyph luminance and not lose all G
+        bg_px = stretched[2, 2].astype(int)
+        fg_px = stretched[12, 30].astype(int)
+        self.assertGreater(int(bg_px[2]), int(fg_px[2]) + 40)
+        self.assertGreater(int(bg_px[1]), 15)
+
+    def test_domain_ocr_fp16_casts_and_int8_cpu_execution(self):
+        import onnx
+        import onnxruntime as ort
+        from proofreader.train.export_onnx import convert_to_fp16, fold_uint8_nhwc_file
+        from proofreader.train.ocr_trainer import RobloxConvSTR, export_ocr_onnx, quantize_ocr_int8
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model = RobloxConvSTR(vocab_size=97, dropout=0.0, use_svtr=True).eval()
+            fp32 = export_ocr_onnx(model, root / "ocr_fp32.onnx")
+            fp32_u8 = fold_uint8_nhwc_file(
+                fp32,
+                root / "ocr_fp32_u8.onnx",
+                mean_rgb=(0.5, 0.5, 0.5),
+                std_rgb=(0.5, 0.5, 0.5),
+                bgr_to_rgb=True,
+                dynamic_hw=True,
+            )
+            fp16 = convert_to_fp16(fp32_u8, root / "ocr_fp16.onnx")
+            int8_nchw = quantize_ocr_int8(fp32, root / "ocr_int8_nchw.onnx", [], max_samples=4)
+            int8_u8 = fold_uint8_nhwc_file(
+                int8_nchw,
+                root / "ocr_int8.onnx",
+                mean_rgb=(0.5, 0.5, 0.5),
+                std_rgb=(0.5, 0.5, 0.5),
+                bgr_to_rgb=True,
+                dynamic_hw=True,
+            )
+
+            m16 = onnx.load(str(fp16))
+            m8 = onnx.load(str(int8_u8))
+            fp16_casts = sum(1 for n in m16.graph.node if n.op_type == "Cast")
+            int8_casts = sum(1 for n in m8.graph.node if n.op_type == "Cast")
+            self.assertLess(fp16_casts, 10)
+            self.assertLessEqual(int8_casts, 2)
+
+            sess = ort.InferenceSession(str(int8_u8), providers=["CPUExecutionProvider"])
+            x = np.random.randint(0, 255, (2, 48, 128, 3), dtype=np.uint8)
+            logits = sess.run(None, {"x": x})[0]
+            self.assertEqual(logits.shape, (2, 64, 97))
+
 
 if __name__ == "__main__":
     unittest.main()

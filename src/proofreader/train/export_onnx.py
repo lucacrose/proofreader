@@ -413,7 +413,7 @@ def build_release_bundle(
     yolo_pt: Path,
     embedder_ckpt: Path,
     prototypes_npz: Path,
-    ocr_fp32_onnx: Path,
+    ocr_fp32_onnx: Optional[Path] = None,
     ocr_vocab_txt: Path,
     fusion_json: Path,
     item_db_json: Path,
@@ -422,6 +422,9 @@ def build_release_bundle(
     output_dir: Path,
     version_tag: str = VERSION_TAG,
     base_url: str = BASE_URL,
+    ocr_fp32_ckpt: Optional[Path] = None,
+    ocr_qat_ckpt: Optional[Path] = None,
+    ocr_calib_strips_dir: Optional[Path] = None,
 ) -> Path:
     output_dir.mkdir(parents=True, exist_ok=True)
     tmp_fp32 = output_dir / "_tmp_fp32"
@@ -430,7 +433,18 @@ def build_release_bundle(
     det_fp32 = export_detector_onnx(yolo_pt, tmp_fp32 / "detector_fp32.onnx")
     emb_fp32 = export_embedder_onnx(embedder_ckpt, tmp_fp32 / "embedder_fp32.onnx")
     ocr_fp32 = tmp_fp32 / "ocr_rec_fp32.onnx"
-    shutil.copy2(ocr_fp32_onnx, ocr_fp32)
+    ocr_qat_fp32: Optional[Path] = None
+    if ocr_fp32_ckpt is not None:
+        from proofreader.train.ocr_trainer import export_ocr_onnx, load_ocr_checkpoint
+
+        export_ocr_onnx(load_ocr_checkpoint(ocr_fp32_ckpt), ocr_fp32)
+        if ocr_qat_ckpt is not None:
+            ocr_qat_fp32 = tmp_fp32 / "ocr_rec_qat_fp32.onnx"
+            export_ocr_onnx(load_ocr_checkpoint(ocr_qat_ckpt), ocr_qat_fp32)
+    elif ocr_fp32_onnx is not None:
+        shutil.copy2(ocr_fp32_onnx, ocr_fp32)
+    else:
+        raise ValueError("Provide either ocr_fp32_ckpt or ocr_fp32_onnx to build_release_bundle.")
 
     proto_data = np.load(prototypes_npz, allow_pickle=False)
     input_size = int(proto_data["input_size"])
@@ -514,8 +528,36 @@ def build_release_bundle(
         bgr_to_rgb=True,
         dynamic_hw=False,
     )
-    # Keep recognition-only PP-OCRv4-rec in FP32 (~7.7 MB) on CPU to preserve CTC character & Robux accuracy
-    ocr_cpu = shutil.copy2(ocr_fp32_u8, output_dir / "ocr_rec_fp32.onnx")
+    if ocr_fp32_ckpt is not None:
+        from proofreader.train.ocr_trainer import quantize_ocr_int8 as quantize_domain_ocr_int8
+
+        strip_paths: list[Path] = []
+        if ocr_calib_strips_dir is not None and ocr_calib_strips_dir.exists():
+            strip_paths = sorted(
+                p for p in ocr_calib_strips_dir.rglob("*.*") if p.is_file() and p.suffix.lower() in image_exts
+            )
+            rng.shuffle(strip_paths)
+            strip_paths = strip_paths[:512]
+        ocr_int8_nchw = quantize_domain_ocr_int8(
+            ocr_qat_fp32 or ocr_fp32,
+            tmp_fp32 / "ocr_rec_int8_nchw.onnx",
+            strip_paths,
+            max_samples=512,
+        )
+        ocr_cpu = fold_uint8_nhwc_file(
+            ocr_int8_nchw,
+            output_dir / "ocr_rec_int8.onnx",
+            mean_rgb=(0.5, 0.5, 0.5),
+            std_rgb=(0.5, 0.5, 0.5),
+            bgr_to_rgb=True,
+            dynamic_hw=True,
+        )
+        stale_fp32_ocr = output_dir / "ocr_rec_fp32.onnx"
+        if stale_fp32_ocr.exists():
+            stale_fp32_ocr.unlink()
+    else:
+        # Keep recognition-only PP-OCRv4-rec in FP32 (~7.7 MB) on CPU to preserve CTC character & Robux accuracy
+        ocr_cpu = shutil.copy2(ocr_fp32_u8, output_dir / "ocr_rec_fp32.onnx")
 
     # Copy shared files
     shutil.copy2(prototypes_npz, output_dir / "prototypes.npz")
@@ -574,7 +616,10 @@ def main():
     parser.add_argument("--yolo-pt", type=Path, required=True)
     parser.add_argument("--embedder-ckpt", type=Path, required=True)
     parser.add_argument("--prototypes", type=Path, required=True)
-    parser.add_argument("--ocr-onnx", type=Path, required=True)
+    parser.add_argument("--ocr-onnx", type=Path, default=None)
+    parser.add_argument("--ocr-fp32-ckpt", type=Path, default=None)
+    parser.add_argument("--ocr-qat-ckpt", type=Path, default=None)
+    parser.add_argument("--ocr-calib-dir", type=Path, default=None)
     parser.add_argument("--ocr-vocab", type=Path, required=True)
     parser.add_argument("--fusion-json", type=Path, required=True)
     parser.add_argument("--item-db", type=Path, required=True)
@@ -588,6 +633,9 @@ def main():
         embedder_ckpt=args.embedder_ckpt,
         prototypes_npz=args.prototypes,
         ocr_fp32_onnx=args.ocr_onnx,
+        ocr_fp32_ckpt=args.ocr_fp32_ckpt,
+        ocr_qat_ckpt=args.ocr_qat_ckpt,
+        ocr_calib_strips_dir=args.ocr_calib_dir,
         ocr_vocab_txt=args.ocr_vocab,
         fusion_json=args.fusion_json,
         item_db_json=args.item_db,

@@ -155,13 +155,15 @@ def _split_multiline_crop(crop_bgr: np.ndarray) -> list[np.ndarray]:
 
 
 def _maybe_stretch_contrast(crop_bgr: np.ndarray) -> np.ndarray:
-    """Enhance low-contrast recolored UI crops without distorting normal crops."""
-    gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
-    lo, hi = np.percentile(gray, (2, 98))
+    """Enhance low-contrast recolored UI crops on luminance (Y) without distorting chromatic hue."""
+    ycrcb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2YCrCb)
+    y = ycrcb[:, :, 0]
+    lo, hi = np.percentile(y, (2, 98))
     if (hi - lo) >= 55.0 or (hi - lo) < 3.0:
         return crop_bgr
-    stretched = (crop_bgr.astype(np.float32) - float(lo)) * (220.0 / max(1.0, float(hi - lo))) + 18.0
-    return np.clip(stretched, 0, 255).astype(np.uint8)
+    y_st = (y.astype(np.float32) - float(lo)) * (220.0 / max(1.0, float(hi - lo))) + 18.0
+    ycrcb[:, :, 0] = np.clip(y_st, 0, 255).astype(np.uint8)
+    return cv2.cvtColor(ycrcb, cv2.COLOR_YCrCb2BGR)
 
 
 def _softmax(logits: np.ndarray) -> np.ndarray:

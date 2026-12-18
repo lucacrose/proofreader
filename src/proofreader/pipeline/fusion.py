@@ -133,7 +133,10 @@ class MultimodalFusion:
             return 0.0
         if cleaned_ocr == cand_proc:
             return 1.0
-        base = float(fuzz.WRatio(cleaned_ocr, cand_proc)) / 100.0
+        # QRatio + token_sort_ratio avoids WRatio's 85.5 partial_token_set ties across shared words
+        q_sc = float(fuzz.QRatio(cleaned_ocr, cand_proc)) / 100.0
+        ts_sc = float(fuzz.token_sort_ratio(cleaned_ocr, cand_proc)) / 100.0
+        base = 0.70 * q_sc + 0.30 * ts_sc
         if is_truncated and len(cleaned_ocr) >= 4 and len(cand_proc) >= len(cleaned_ocr):
             prefix_exact = float(fuzz.ratio(cleaned_ocr, cand_proc[: len(cleaned_ocr)])) / 100.0
             window = cand_proc[: min(len(cand_proc), len(cleaned_ocr) + 2)]
@@ -175,6 +178,7 @@ class MultimodalFusion:
         matches = process.extract(
             cleaned_proc,
             shortlist,
+            scorer=fuzz.QRatio,
             processor=utils.default_process,
             limit=extract_limit,
         )
