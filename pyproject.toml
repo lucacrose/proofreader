@@ -23,7 +23,6 @@ classifiers = [
 
 dependencies = [
     "numpy>=1.24.0",
-    "onnxruntime>=1.19.0",
     "opencv-python-headless>=4.8.0",
     "platformdirs>=4.0.0",
     "rapidfuzz>=3.0.0",
@@ -31,6 +30,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+cpu = ["onnxruntime>=1.19.0"]
 cuda = ["onnxruntime-gpu>=1.19.0"]
 directml = ["onnxruntime-directml>=1.19.0"]
 openvino = ["onnxruntime-openvino>=1.19.0"]
