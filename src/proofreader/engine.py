@@ -585,6 +585,11 @@ class TradeEngine:
                     ocr_hypotheses=ocr_res.hypotheses if ocr_res else None,
                     thumb_confidence=rc.thumb.confidence if rc.thumb else 0.0,
                 )
+                if (
+                    pred_item.decision_source == "unresolved"
+                    and not (rc.thumb is not None and rc.thumb.confidence > 0.0 and key in vis_map)
+                ):
+                    continue
                 side_items[side_name].append(pred_item)
 
             outgoing_side = TradeSidePrediction(

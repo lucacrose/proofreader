@@ -1455,6 +1455,80 @@ class TestSubcenterEmbedderAndBatchEngine(unittest.TestCase):
 
             self.assertEqual(seen_cudnn, [("cuda", "fp16", "HEURISTIC"), ("cuda", "fp16", "EXHAUSTIVE")])
 
+    def test_suppress_unresolved_and_weak_ocr_only_junk_emissions(self):
+        from types import SimpleNamespace
+        from proofreader.pipeline.ocr import OCRTextResult
+        from proofreader.pipeline.resolver import SpatialResolver
+
+        db = [
+            {"id": 101, "name": "Domino Crown"},
+            {"id": 102, "name": "Virtual Commando"},
+        ]
+        fusion = MultimodalFusion(
+            item_db=db,
+            id_to_index={101: 0, 102: 1},
+            config=FusionConfig(ood_ocr_threshold=0.50, min_acceptance_confidence=0.15),
+        )
+        # Weak partial match without thumbnail ("VividDeals Completed") must become unresolved
+        weak = fusion.fuse_item(
+            det_confidence=0.50,
+            card_bbox=(0, 0, 150, 40),
+            thumb_bbox=None,
+            name_bbox=(2, 2, 148, 38),
+            visual=None,
+            ocr_raw_text="VividDeals Completed",
+            ocr_confidence=0.99,
+            ocr_triggered=True,
+            top_k=2,
+        )
+        self.assertEqual(weak.decision_source, "unresolved")
+
+        # Strong catalog match without thumbnail stays ocr_only
+        strong = fusion.fuse_item(
+            det_confidence=0.90,
+            card_bbox=(0, 0, 150, 40),
+            thumb_bbox=None,
+            name_bbox=(2, 2, 148, 38),
+            visual=None,
+            ocr_raw_text="Domino Crown",
+            ocr_confidence=0.95,
+            ocr_triggered=True,
+            top_k=2,
+        )
+        self.assertEqual(strong.decision_source, "ocr_only")
+        self.assertEqual(strong.id, 101)
+
+        # TradeEngine drops thumb-less unresolved junk boxes while keeping strong ocr_only cards
+        eng = TradeEngine.__new__(TradeEngine)
+        eng.default_top_k = 3
+        eng.model_version = "2.0.0"
+        eng.provider = "CPUExecutionProvider"
+        eng._executor = None
+        eng.resolver = SpatialResolver()
+        eng.fusion = fusion
+        eng.embedder = SimpleNamespace(match_crops=lambda crops, **kw: [])
+        eng.ocr = SimpleNamespace(
+            recognize_batch=lambda names, _rbx: (
+                [
+                    OCRTextResult("VividDeals Completed", 0.99, [0.99] * 20),
+                    OCRTextResult("Domino Crown", 0.95, [0.95] * 12),
+                ],
+                [],
+            ),
+            parse_robux_int=ONNXTextRecognizer.parse_robux_int,
+        )
+        junk_card = Detection(0, "item_card", 0.50, (10, 20, 160, 60), (0.02, 0.04, 0.32, 0.12))
+        junk_name = Detection(2, "item_name", 0.50, (12, 22, 158, 58), (0.024, 0.044, 0.316, 0.116))
+        real_card = Detection(0, "item_card", 0.92, (180, 20, 330, 60), (0.36, 0.04, 0.66, 0.12))
+        real_name = Detection(2, "item_name", 0.92, (182, 22, 328, 58), (0.364, 0.044, 0.656, 0.116))
+        eng.detector = SimpleNamespace(
+            detect=lambda img, conf_threshold=0.25: [junk_card, junk_name, real_card, real_name]
+        )
+        pred = eng.analyze(np.zeros((500, 500, 3), dtype=np.uint8))
+        eng.close()
+        self.assertEqual([it.id for it in pred.outgoing.items], [101])
+        self.assertEqual(pred.outgoing.items[0].decision_source, "ocr_only")
+
 
 if __name__ == "__main__":
     unittest.main()

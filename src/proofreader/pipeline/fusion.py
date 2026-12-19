@@ -487,13 +487,14 @@ class MultimodalFusion:
         ]
 
         top_conf = candidates[0].confidence if candidates else 0.0
+        min_ocr_only_score = max(self.config.ood_ocr_threshold, 0.60)
         if include_ood or top_conf < self.config.min_acceptance_confidence:
             source: DecisionSource = "unresolved"
         elif has_thumb and (ocr_map or (has_name and ocr_triggered)):
             source = "multimodal_fusion"
         elif has_thumb:
             source = "visual_only"
-        elif ocr_map or (has_name and ocr_triggered):
+        elif (ocr_map or (has_name and ocr_triggered)) and max_ocr >= min_ocr_only_score:
             source = "ocr_only"
         else:
             source = "unresolved"
