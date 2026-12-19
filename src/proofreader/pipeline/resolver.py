@@ -288,6 +288,48 @@ class SpatialResolver:
                     admitted.append(d)
         return admitted
 
+    @staticmethod
+    def _cap_side_cards(
+        cards: list[ResolvedCard],
+        row_tolerance: float,
+        max_items: int = 4,
+    ) -> list[ResolvedCard]:
+        """Enforce Roblox's 4-slot-per-side limit, keeping highest-confidence real-thumb cards."""
+        if len(cards) <= max_items:
+            return _sort_reading_order(cards, row_tolerance)
+        ranked = sorted(
+            cards,
+            key=lambda c: (
+                c.thumb is not None and c.thumb.confidence > 0.0,
+                c.card.confidence,
+            ),
+            reverse=True,
+        )[:max_items]
+        return _sort_reading_order(ranked, row_tolerance)
+
+    @staticmethod
+    def _find_inter_panel_edge_gap(
+        cards: list[Detection],
+        median_card_height: float,
+        min_edge_gap_ratio: float = 0.45,
+    ) -> Optional[float]:
+        """Find a true inter-panel gap between card rows (distinguishing 2x2 grids from 2 sides)."""
+        if len(cards) < 2 or median_card_height <= 0.0:
+            return None
+        ordered = sorted(cards, key=lambda c: _center_y(c))
+        running_max_y2 = float(ordered[0].bbox_xyxy[3])
+        best_gap = 0.0
+        best_split: Optional[float] = None
+        min_gap = min_edge_gap_ratio * median_card_height
+        for idx in range(1, len(ordered)):
+            curr_y1 = float(ordered[idx].bbox_xyxy[1])
+            edge_gap = curr_y1 - running_max_y2
+            if edge_gap > best_gap and edge_gap >= min_gap:
+                best_gap = edge_gap
+                best_split = 0.5 * (running_max_y2 + curr_y1)
+            running_max_y2 = max(running_max_y2, float(ordered[idx].bbox_xyxy[3]))
+        return best_split
+
     def _determine_split(
         self,
         parents: list[Detection],
@@ -298,8 +340,29 @@ class SpatialResolver:
     ) -> tuple[float, SplitMethod]:
         best_incoming = max(incoming_headers, key=lambda d: d.confidence, default=None)
         best_outgoing = max(outgoing_headers, key=lambda d: d.confidence, default=None)
+        cards_only = [p for p in parents if p.label == "item_card"]
 
-        if best_incoming is not None:
+        if incoming_headers:
+            # Prefer an incoming_header that genuinely separates cards into both sides
+            # (handles misclassified outgoing headers / bottom chrome headers).
+            scored_in: list[tuple[bool, bool, float, float]] = []
+            for ih in incoming_headers:
+                y = float(ih.bbox_xyxy[1])
+                n_above = sum(1 for c in cards_only if _center_y(c) < y)
+                n_below = len(cards_only) - n_above
+                both_non_empty = n_above >= 1 and n_below >= 1
+                within_4 = n_above <= 4 and n_below <= 4
+                scored_in.append((both_non_empty, within_4, float(ih.confidence), y))
+            interior = [row for row in scored_in if row[0]]
+            if interior:
+                _, _, _, split_y = max(interior, key=lambda r: (r[1], r[2]))
+                return split_y, "header_incoming"
+            # No header leaves cards on both sides: check for a clear inter-panel edge gap
+            # (e.g., outgoing header misclassified as incoming_header above all cards).
+            edge_split = self._find_inter_panel_edge_gap(cards_only, median_card_height)
+            if edge_split is not None:
+                return edge_split, "gap_heuristic"
+            assert best_incoming is not None
             return float(best_incoming.bbox_xyxy[1]), "header_incoming"
 
         # Relative gap threshold anchored to card height (or image height if no cards exist)
@@ -511,8 +574,8 @@ class SpatialResolver:
             else:
                 incoming_cards.append(resolved)
 
-        outgoing_cards = _sort_reading_order(outgoing_cards, row_tolerance)
-        incoming_cards = _sort_reading_order(incoming_cards, row_tolerance)
+        outgoing_cards = self._cap_side_cards(outgoing_cards, row_tolerance)
+        incoming_cards = self._cap_side_cards(incoming_cards, row_tolerance)
 
         outgoing_robux: Optional[ResolvedRobuxBox] = None
         incoming_robux: Optional[ResolvedRobuxBox] = None

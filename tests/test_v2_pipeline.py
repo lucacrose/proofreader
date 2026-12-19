@@ -1529,6 +1529,68 @@ class TestSubcenterEmbedderAndBatchEngine(unittest.TestCase):
         self.assertEqual([it.id for it in pred.outgoing.items], [101])
         self.assertEqual(pred.outgoing.items[0].decision_source, "ocr_only")
 
+    def test_resolver_header_disambiguation_edge_gap_and_four_slot_cap(self):
+        from proofreader.pipeline.resolver import SpatialResolver
+
+        res = SpatialResolver()
+
+        # 1) Misclassified higher-conf outer incoming_header above row 1 + true header between rows -> 1 + 4
+        dets_dual_hdr = [
+            Detection(6, "incoming_header", 0.90, (15, 81, 160, 116), (0.03, 0.12, 0.31, 0.17)),
+            Detection(6, "incoming_header", 0.85, (14, 388, 180, 421), (0.03, 0.56, 0.35, 0.61)),
+            Detection(0, "item_card", 0.98, (17, 111, 128, 302), (0.03, 0.16, 0.25, 0.44)),
+            Detection(0, "item_card", 0.98, (17, 417, 128, 590), (0.03, 0.61, 0.25, 0.86)),
+            Detection(0, "item_card", 0.98, (131, 417, 242, 608), (0.25, 0.61, 0.47, 0.89)),
+            Detection(0, "item_card", 0.98, (244, 417, 355, 609), (0.47, 0.61, 0.69, 0.89)),
+            Detection(0, "item_card", 0.98, (358, 417, 470, 590), (0.70, 0.61, 0.91, 0.86)),
+        ]
+        lay_dual = res.resolve(dets_dual_hdr, image_size=(515, 687))
+        self.assertEqual(lay_dual.split_method, "header_incoming")
+        self.assertEqual(len(lay_dual.outgoing_cards), 1)
+        self.assertEqual(len(lay_dual.incoming_cards), 4)
+
+        # 2) Single misclassified incoming_header above all cards with clear inter-panel gap -> 1 + 3
+        dets_single_outer = [
+            Detection(6, "incoming_header", 0.83, (555, 61, 705, 100), (0.48, 0.10, 0.61, 0.16)),
+            Detection(0, "item_card", 0.98, (559, 92, 698, 259), (0.49, 0.15, 0.61, 0.41)),
+            Detection(0, "item_card", 0.98, (559, 384, 698, 552), (0.49, 0.61, 0.61, 0.88)),
+            Detection(0, "item_card", 0.98, (702, 384, 841, 567), (0.61, 0.61, 0.73, 0.90)),
+            Detection(0, "item_card", 0.98, (845, 384, 986, 568), (0.73, 0.61, 0.86, 0.90)),
+        ]
+        lay_gap = res.resolve(dets_single_outer, image_size=(1151, 630))
+        self.assertEqual(lay_gap.split_method, "gap_heuristic")
+        self.assertEqual(len(lay_gap.outgoing_cards), 1)
+        self.assertEqual(len(lay_gap.incoming_cards), 3)
+
+        # 3) Single-sided 2x2 tight incoming grid (small edge gap) stays 0 + 4
+        dets_2x2 = [
+            Detection(6, "incoming_header", 0.95, (20, 60, 180, 95), (0.04, 0.09, 0.36, 0.14)),
+            Detection(0, "item_card", 0.98, (20, 100, 140, 280), (0.04, 0.14, 0.28, 0.40)),
+            Detection(0, "item_card", 0.98, (150, 100, 270, 280), (0.30, 0.14, 0.54, 0.40)),
+            Detection(0, "item_card", 0.98, (20, 295, 140, 475), (0.04, 0.42, 0.28, 0.68)),
+            Detection(0, "item_card", 0.98, (150, 295, 270, 475), (0.30, 0.42, 0.54, 0.68)),
+        ]
+        lay_2x2 = res.resolve(dets_2x2, image_size=(500, 700))
+        self.assertEqual(len(lay_2x2.outgoing_cards), 0)
+        self.assertEqual(len(lay_2x2.incoming_cards), 4)
+
+        # 4) 5 candidate cards on one side -> pruned to top 4 (real thumb beats thumb-less / low-conf)
+        dets_5 = [
+            Detection(6, "incoming_header", 0.95, (20, 400, 180, 435), (0.03, 0.57, 0.26, 0.62)),
+            *[
+                Detection(0, "item_card", 0.95, (20 + i * 110, 100, 120 + i * 110, 280), (0.03, 0.14, 0.17, 0.40))
+                for i in range(4)
+            ],
+            *[
+                Detection(1, "item_thumb", 0.95, (24 + i * 110, 104, 116 + i * 110, 200), (0.03, 0.15, 0.16, 0.29))
+                for i in range(4)
+            ],
+            Detection(0, "item_card", 0.60, (460, 100, 560, 280), (0.65, 0.14, 0.80, 0.40)),  # 5th card, no thumb
+        ]
+        lay_cap = res.resolve(dets_5, image_size=(700, 700))
+        self.assertEqual(len(lay_cap.outgoing_cards), 4)
+        self.assertTrue(all(c.thumb is not None for c in lay_cap.outgoing_cards))
+
 
 if __name__ == "__main__":
     unittest.main()
