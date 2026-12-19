@@ -6,7 +6,7 @@ import json
 import os
 from pathlib import Path
 import time
-from typing import Optional, Union
+from typing import Iterable, Iterator, Optional, Union
 import warnings
 
 import cv2
@@ -103,9 +103,13 @@ class TradeEngine:
         self.default_top_k = top_k
         self.backend = RuntimeBackend(device=device, precision=precision)
         bundle_mgr = AssetManager(bundle_dir=bundle_dir)
-        self.assets = bundle_mgr.ensure_bundle(
-            precision=self.backend.selection.bundle_precision
-        )
+        bundle_prec = self.backend.selection.bundle_precision
+        if (
+            self.backend.selection.provider == "TensorrtExecutionProvider"
+            and bundle_prec == "int8"
+        ):
+            bundle_prec = "trt_int8"
+        self.assets = bundle_mgr.ensure_bundle(precision=bundle_prec)
 
         self.detector = ONNXDetector(
             self.assets.detector_path,
@@ -707,6 +711,95 @@ class TradeEngine:
             t_start=t_start,
             conf_threshold=conf_threshold,
         )
+
+    def analyze_stream(
+        self,
+        images: Iterable[ImageInput],
+        batch_size: int = 16,
+        conf_threshold: float = DEFAULT_CONF_THRESHOLD,
+        top_k: Optional[int] = None,
+    ) -> Iterator[TradePrediction]:
+        """Yield predictions with 2-slot double-buffered async decode/letterbox prefetch."""
+        if batch_size < 1:
+            raise ValueError("batch_size must be >= 1")
+        k = self.default_top_k if top_k is None else top_k
+        detect_conf = min(conf_threshold, INTRA_PANEL_CONF_THRESHOLD, GRID_PRIOR_CONF_THRESHOLD)
+        use_prefetch = (
+            batch_size >= 4
+            and isinstance(getattr(self.detector, "is_nhwc_uint8", None), bool)
+            and self.detector.is_nhwc_uint8
+        )
+
+        def _take_chunks(src_iter: Iterable[ImageInput]):
+            chunk: list[ImageInput] = []
+            for item in src_iter:
+                chunk.append(item)
+                if len(chunk) >= batch_size:
+                    yield chunk
+                    chunk = []
+            if chunk:
+                yield chunk
+
+        chunk_iter = _take_chunks(images)
+        if not use_prefetch:
+            for chunk in chunk_iter:
+                yield from self.analyze_batch(chunk, conf_threshold=conf_threshold, top_k=k)
+            return
+
+        dw, dh = self.detector.input_size
+        executor = self._get_executor()
+
+        def _prepare_batch(chunk: list[ImageInput]):
+            t0 = time.perf_counter()
+            m = len(chunk)
+            canvas = np.empty((m, dh, dw, 3), dtype=np.uint8)
+
+            def _work(idx: int, src: ImageInput):
+                img = load_image(src)
+                _, scale, pad_xy = _letterbox(img, (dw, dh), out=canvas[idx])
+                return img, (scale, pad_xy)
+
+            rows = list(executor.map(_work, range(m), chunk))
+            loaded = [r[0] for r in rows]
+            metas = [r[1] for r in rows]
+            prep_ms = ((time.perf_counter() - t0) * 1000.0) / m
+            return loaded, canvas, metas, prep_ms
+
+        first_chunk = next(chunk_iter, None)
+        if first_chunk is None:
+            return
+        prefetch_exec = ThreadPoolExecutor(max_workers=1)
+        try:
+            cur_future = prefetch_exec.submit(_prepare_batch, first_chunk)
+            while True:
+                next_chunk = next(chunk_iter, None)
+                nxt_future = (
+                    prefetch_exec.submit(_prepare_batch, next_chunk)
+                    if next_chunk is not None
+                    else None
+                )
+                loaded, canvas, metas, prep_ms = cur_future.result()
+                t_start = time.perf_counter()
+                t_det = time.perf_counter()
+                batch_dets = self.detector.detect_preletterboxed_batch(
+                    loaded, canvas, metas, conf_threshold=detect_conf
+                )
+                detect_ms = ((time.perf_counter() - t_det) * 1000.0) / len(loaded)
+                preds = self._run_stages_after_detection(
+                    images_np=loaded,
+                    batch_detections=batch_dets,
+                    preprocess_ms=prep_ms,
+                    detect_ms=detect_ms,
+                    top_k=k,
+                    t_start=t_start,
+                    conf_threshold=conf_threshold,
+                )
+                yield from preds
+                if nxt_future is None:
+                    break
+                cur_future = nxt_future
+        finally:
+            prefetch_exec.shutdown(wait=False)
 
     def process_image(
         self,

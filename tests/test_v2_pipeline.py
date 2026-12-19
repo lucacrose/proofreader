@@ -1224,6 +1224,85 @@ class TestSubcenterEmbedderAndBatchEngine(unittest.TestCase):
         self.assertEqual(sum(1 for d in adm if d.label == "item_card"), 5)
         self.assertEqual(sum(1 for d in adm if d.label == "item_thumb"), 1)
 
+    def test_openvino_provider_options_and_analyze_stream_parity(self):
+        from types import SimpleNamespace
+        from proofreader.pipeline.resolver import SpatialResolver
+
+        with patch(
+            "proofreader.runtime.backend.ort.get_available_providers",
+            return_value=["OpenVINOExecutionProvider", "CPUExecutionProvider"],
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                ov = RuntimeBackend(device="openvino", cache_dir=Path(tmp))
+                opts = ov.selection.provider_options
+                self.assertEqual(opts["device_type"], "CPU")
+                self.assertGreaterEqual(opts["num_of_threads"], 1)
+                self.assertTrue(Path(opts["cache_dir"]).exists())
+
+                ov32 = RuntimeBackend(device="openvino", precision="fp32", cache_dir=Path(tmp))
+                self.assertEqual(ov32.selection.provider_options["device_type"], "CPU_FP32")
+
+        # Test analyze_stream double-buffered prefetch parity & ordering against analyze()
+        eng = TradeEngine.__new__(TradeEngine)
+        eng.default_top_k = 3
+        eng.model_version = "2.0.0"
+        eng.provider = "TensorrtExecutionProvider"
+        eng._executor = None
+        eng.resolver = SpatialResolver()
+        eng.fusion = MultimodalFusion(
+            item_db=[{"id": 101, "name": "Domino Crown"}, {"id": 102, "name": "Valkyrie Helm"}],
+            id_to_index={101: 0, 102: 1},
+            config=FusionConfig(),
+        )
+
+        class _SeqDet:
+            is_nhwc_uint8 = True
+            input_size = (640, 640)
+            provider = "TensorrtExecutionProvider"
+
+            def _det_for(self, img):
+                # Encode image pixel value into bbox x1 so ordering mistakes fail immediately
+                val = int(img[0, 0, 0])
+                return [
+                    Detection(0, "item_card", 0.95, (10 + val, 20, 150 + val, 120), (0.01, 0.06, 0.2, 0.4)),
+                    Detection(1, "item_thumb", 0.95, (20 + val, 24, 140 + val, 84), (0.02, 0.08, 0.18, 0.28)),
+                    Detection(2, "item_name", 0.90, (20 + val, 88, 140 + val, 114), (0.02, 0.29, 0.18, 0.38)),
+                ]
+
+            def detect(self, img, conf_threshold=0.25):
+                return self._det_for(img)
+
+            def detect_preletterboxed_batch(self, images, canvas_b, metas, conf_threshold=0.25):
+                return [self._det_for(im) for im in images]
+
+        eng.detector = _SeqDet()
+        eng.embedder = SimpleNamespace(
+            match_crops=lambda crops, **kw: [
+                VisualMatchResult([101 if int(c[0, 0, 0]) % 2 == 0 else 102], [0.99], [0.91], 0.95)
+                for c in crops
+            ]
+        )
+        eng.ocr = SimpleNamespace(
+            recognize_batch=lambda n, r: ([], []),
+            parse_robux_int=ONNXTextRecognizer.parse_robux_int,
+        )
+
+        imgs = [np.full((300, 400, 3), i * 7, dtype=np.uint8) for i in range(11)]
+        expected = [eng.analyze(im) for im in imgs]
+        # Pass generator (non-list iterable) with batch_size=4 to cover partial tail chunk + prefetch
+        streamed = list(eng.analyze_stream((im for im in imgs), batch_size=4))
+        self.assertEqual(list(eng.analyze_stream([], batch_size=4)), [])
+        eng.close()
+        self.assertEqual(len(streamed), len(expected))
+        self.assertEqual(
+            [p.outgoing.items[0].card_bbox for p in streamed],
+            [p.outgoing.items[0].card_bbox for p in expected],
+        )
+        self.assertEqual(
+            [p.outgoing.items[0].id for p in streamed],
+            [p.outgoing.items[0].id for p in expected],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

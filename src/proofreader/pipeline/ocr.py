@@ -417,6 +417,8 @@ class ONNXTextRecognizer:
         if t_len == 0:
             return []
         log_probs = np.log(np.maximum(raw_probs, 1e-12))
+        probs_rows: list[list[float]] = raw_probs.tolist()
+        lp_rows: list[list[float]] = log_probs.tolist()
         neg_inf = -1e25
 
         digit_tids = getattr(self, "_robux_digit_tids", None)
@@ -427,87 +429,107 @@ class ONNXTextRecognizer:
                 if self.vocab[idx] in "0123456789,"
             ]
         digit_tids = [(tid, ch) for tid, ch in digit_tids if tid < vocab_dim]
+        if not digit_tids:
+            return []
 
-        # Key: (text, state) -> [p_b, p_nb, char_confs, best_prob_src]
-        beams: dict[tuple[str, tuple[str, int]], tuple[float, float, list[float]]] = {
-            ("", ("INIT", 0)): (0.0, neg_inf, [])
+        # Key: (text, state) -> (p_b, p_nb, p_tot, char_confs)
+        beams: dict[tuple[str, tuple[str, int]], tuple[float, float, float, list[float]]] = {
+            ("", ("INIT", 0)): (0.0, neg_inf, 0.0, [])
         }
+        pending_blank = 0.0
+        dfa_step = self._robux_dfa_step
+
+        def _upd(
+            target: dict[tuple[str, tuple[str, int]], tuple[float, float, float, list[float]]],
+            k: tuple[str, tuple[str, int]],
+            dp_b: float,
+            dp_nb: float,
+            confs: list[float],
+        ) -> None:
+            cur = target.get(k)
+            if cur is None:
+                p_tot = dp_nb if dp_b < -1e18 else dp_b
+                target[k] = (dp_b, dp_nb, p_tot, confs)
+                return
+            cb, cnb, ctot, cconfs = cur
+            if dp_b > -1e18:
+                nb = dp_b if cb < -1e18 else _logaddexp(cb, dp_b)
+                ntot = nb if cnb < -1e18 else _logaddexp(nb, cnb)
+                target[k] = (nb, cnb, ntot, confs if dp_b > ctot else cconfs)
+            else:
+                nnb = dp_nb if cnb < -1e18 else _logaddexp(cnb, dp_nb)
+                ntot = nnb if cb < -1e18 else _logaddexp(cb, nnb)
+                target[k] = (cb, nnb, ntot, confs if dp_nb > ctot else cconfs)
 
         for t in range(t_len):
-            row_p = raw_probs[t]
-            row_lp = log_probs[t]
-            log_blank = float(row_lp[0])
-            active_toks = [(tid, ch) for tid, ch in digit_tids if row_p[tid] >= 1e-4]
-            if not active_toks and digit_tids:
-                best_tid, best_ch = max(digit_tids, key=lambda pair: float(row_p[pair[0]]))
-                if row_p[best_tid] >= 1e-6:
-                    active_toks = [(best_tid, best_ch)]
+            row_p = probs_rows[t]
+            row_lp = lp_rows[t]
+            log_blank = row_lp[0]
+            active_toks = [
+                (tid, ch, row_lp[tid], row_p[tid])
+                for tid, ch in digit_tids
+                if row_p[tid] >= 5e-3
+            ]
+            if not active_toks:
+                pending_blank += log_blank
+                continue
 
-            next_beams: dict[tuple[str, tuple[str, int]], tuple[float, float, list[float]]] = {}
+            if pending_blank != 0.0:
+                beams = {
+                    k: (pt + pending_blank, neg_inf, pt + pending_blank, confs)
+                    for k, (_, _, pt, confs) in beams.items()
+                }
+                pending_blank = 0.0
 
-            def _upd(
-                k: tuple[str, tuple[str, int]],
-                dp_b: float,
-                dp_nb: float,
-                confs: list[float],
-            ) -> None:
-                cur = next_beams.get(k)
-                if cur is None:
-                    next_beams[k] = (dp_b, dp_nb, confs)
-                    return
-                cb, cnb, cconfs = cur
-                nb = _logaddexp(cb, dp_b)
-                nnb = _logaddexp(cnb, dp_nb)
-                chosen = confs if _logaddexp(dp_b, dp_nb) > _logaddexp(cb, cnb) else cconfs
-                next_beams[k] = (nb, nnb, chosen)
-
-            for (text, state), (p_b, p_nb, confs) in beams.items():
-                p_tot = _logaddexp(p_b, p_nb)
-                _upd((text, state), p_tot + log_blank, neg_inf, confs)
+            next_beams: dict[tuple[str, tuple[str, int]], tuple[float, float, float, list[float]]] = {}
+            for (text, state), (p_b, p_nb, p_tot, confs) in beams.items():
+                _upd(next_beams, (text, state), p_tot + log_blank, neg_inf, confs)
                 last_ch = text[-1] if text else ""
 
-                for tid, ch in active_toks:
-                    tok_lp = float(row_lp[tid])
-                    tok_p = float(row_p[tid])
+                for tid, ch, tok_lp, tok_p in active_toks:
                     if text and ch == last_ch:
                         # Non-blank repeats collapse into current suffix cleanly
                         new_confs = list(confs)
                         if new_confs and tok_p > new_confs[-1]:
                             new_confs[-1] = tok_p
-                        _upd((text, state), neg_inf, p_nb + tok_lp, new_confs)
+                        _upd(next_beams, (text, state), neg_inf, p_nb + tok_lp, new_confs)
                         if p_b > -1e15:
-                            step = self._robux_dfa_step(state, ch)
+                            step = dfa_step(state, ch)
                             if step is not None:
                                 nxt_state, penalty = step
                                 _upd(
+                                    next_beams,
                                     (text + ch, nxt_state),
                                     neg_inf,
                                     p_b + tok_lp + penalty,
                                     confs + [tok_p],
                                 )
                     else:
-                        step = self._robux_dfa_step(state, ch)
+                        step = dfa_step(state, ch)
                         if step is not None:
                             nxt_state, penalty = step
                             _upd(
+                                next_beams,
                                 (text + ch, nxt_state),
                                 neg_inf,
                                 p_tot + tok_lp + penalty,
                                 confs + [tok_p],
                             )
 
-            ranked = sorted(
-                next_beams.items(),
-                key=lambda kv: _logaddexp(kv[1][0], kv[1][1]),
-                reverse=True,
-            )[:beam_width]
-            beams = dict(ranked)
+            ranked = [(v[2], k, v) for k, v in next_beams.items()]
+            ranked.sort(reverse=True)
+            beams = {k: v for _, k, v in ranked[:beam_width]}
+
+        if pending_blank != 0.0:
+            beams = {
+                k: (pt + pending_blank, neg_inf, pt + pending_blank, confs)
+                for k, (_, _, pt, confs) in beams.items()
+            }
 
         completed: list[tuple[float, str, list[float]]] = []
         fallback: list[tuple[float, str, list[float]]] = []
-        empty_score = -1e25
-        for (text, (phase, cnt)), (p_b, p_nb, confs) in beams.items():
-            score = _logaddexp(p_b, p_nb)
+        empty_score = neg_inf
+        for (text, (phase, cnt)), (_, _, score, confs) in beams.items():
             if not text:
                 empty_score = max(empty_score, score)
                 continue

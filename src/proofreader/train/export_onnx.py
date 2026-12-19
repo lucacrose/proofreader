@@ -336,6 +336,103 @@ def quantize_detector_int8(
     return int8_path
 
 
+def quantize_detector_qdq(
+    fp32_path: Path, int8_path: Path, image_paths: Iterable[Path], max_samples: int = 128
+) -> Path:
+    """Export QDQ symmetric QInt8 detector ONNX for TensorRT INT8 Tensor Core fusion."""
+    from onnxruntime.quantization.shape_inference import quant_pre_process
+
+    prep_path = int8_path.with_name(int8_path.stem + "_prep.onnx")
+    quant_pre_process(str(fp32_path), str(prep_path), skip_symbolic_shape=True, auto_merge=True)
+    model = onnx.shape_inference.infer_shapes(onnx.load(str(prep_path)))
+    onnx.save(model, str(prep_path))
+    input_name = model.graph.input[0].name
+    tensors = _collect_detector_calib_tensors(image_paths, max_samples=max_samples)
+    if not tensors:
+        raise RuntimeError("No calibration images found for detector QDQ INT8 PTQ.")
+
+    exclude_nodes = [
+        node.name
+        for node in model.graph.node
+        if node.name
+        and any(
+            tag in node.name.lower()
+            for tag in ("model.23", "model.22", "dfl", "cv2", "cv3", "one2one", "topk", "reducemax")
+        )
+    ]
+    reader = _DictDataReader(input_name, tensors)
+    quantize_static(
+        model_input=str(prep_path),
+        model_output=str(int8_path),
+        calibration_data_reader=reader,
+        quant_format=QuantFormat.QDQ,
+        activation_type=QuantType.QInt8,
+        weight_type=QuantType.QInt8,
+        calibrate_method=CalibrationMethod.Entropy,
+        op_types_to_quantize=["Conv"],
+        nodes_to_exclude=exclude_nodes,
+        per_channel=True,
+        extra_options={
+            "ActivationSymmetric": True,
+            "WeightSymmetric": True,
+            "QuantizeBias": False,
+        },
+    )
+    prep_path.unlink(missing_ok=True)
+    return int8_path
+
+
+def quantize_embedder_qdq(
+    fp32_path: Path,
+    int8_path: Path,
+    crop_paths: Iterable[Path],
+    input_size: int,
+    mean: np.ndarray,
+    std: np.ndarray,
+    max_samples: int = 256,
+) -> Path:
+    """Export QDQ symmetric QInt8 embedder ONNX for TensorRT INT8 Tensor Core fusion."""
+    from onnxruntime.quantization.shape_inference import quant_pre_process
+
+    prep_path = int8_path.with_name(int8_path.stem + "_prep.onnx")
+    quant_pre_process(str(fp32_path), str(prep_path), skip_symbolic_shape=True, auto_merge=True)
+    model = onnx.shape_inference.infer_shapes(onnx.load(str(prep_path)))
+    onnx.save(model, str(prep_path))
+    input_name = model.graph.input[0].name
+    tensors = _collect_embedder_calib_tensors(
+        crop_paths, input_size=input_size, mean=mean, std=std, max_samples=max_samples
+    )
+    if not tensors:
+        raise RuntimeError("No calibration crops found for embedder QDQ INT8 PTQ.")
+
+    exclude_nodes = [
+        node.name
+        for node in model.graph.node
+        if node.name
+        and any(tag in node.name.lower() for tag in ("head", "gemm", "matmul", "lpnorm", "reducel2", "div"))
+    ]
+    reader = _DictDataReader(input_name, tensors)
+    quantize_static(
+        model_input=str(prep_path),
+        model_output=str(int8_path),
+        calibration_data_reader=reader,
+        quant_format=QuantFormat.QDQ,
+        activation_type=QuantType.QInt8,
+        weight_type=QuantType.QInt8,
+        calibrate_method=CalibrationMethod.Entropy,
+        op_types_to_quantize=["Conv"],
+        nodes_to_exclude=exclude_nodes,
+        per_channel=True,
+        extra_options={
+            "ActivationSymmetric": True,
+            "WeightSymmetric": True,
+            "QuantizeBias": False,
+        },
+    )
+    prep_path.unlink(missing_ok=True)
+    return int8_path
+
+
 def quantize_embedder_int8(
     fp32_path: Path,
     int8_path: Path,
@@ -372,6 +469,103 @@ def quantize_embedder_int8(
         nodes_to_exclude=exclude_nodes,
         per_channel=True,
     )
+    return int8_path
+
+
+def quantize_detector_qdq(
+    fp32_path: Path, int8_path: Path, image_paths: Iterable[Path], max_samples: int = 128
+) -> Path:
+    """Export QDQ symmetric QInt8 detector ONNX for TensorRT INT8 Tensor Core fusion."""
+    from onnxruntime.quantization.shape_inference import quant_pre_process
+
+    prep_path = int8_path.with_name(int8_path.stem + "_prep.onnx")
+    quant_pre_process(str(fp32_path), str(prep_path), skip_symbolic_shape=True, auto_merge=True)
+    model = onnx.shape_inference.infer_shapes(onnx.load(str(prep_path)))
+    onnx.save(model, str(prep_path))
+    input_name = model.graph.input[0].name
+    tensors = _collect_detector_calib_tensors(image_paths, max_samples=max_samples)
+    if not tensors:
+        raise RuntimeError("No calibration images found for detector QDQ INT8 PTQ.")
+
+    exclude_nodes = [
+        node.name
+        for node in model.graph.node
+        if node.name
+        and any(
+            tag in node.name.lower()
+            for tag in ("model.23", "model.22", "dfl", "cv2", "cv3", "one2one", "topk", "reducemax")
+        )
+    ]
+    reader = _DictDataReader(input_name, tensors)
+    quantize_static(
+        model_input=str(prep_path),
+        model_output=str(int8_path),
+        calibration_data_reader=reader,
+        quant_format=QuantFormat.QDQ,
+        activation_type=QuantType.QInt8,
+        weight_type=QuantType.QInt8,
+        calibrate_method=CalibrationMethod.Entropy,
+        op_types_to_quantize=["Conv"],
+        nodes_to_exclude=exclude_nodes,
+        per_channel=True,
+        extra_options={
+            "ActivationSymmetric": True,
+            "WeightSymmetric": True,
+            "QuantizeBias": False,
+        },
+    )
+    prep_path.unlink(missing_ok=True)
+    return int8_path
+
+
+def quantize_embedder_qdq(
+    fp32_path: Path,
+    int8_path: Path,
+    crop_paths: Iterable[Path],
+    input_size: int,
+    mean: np.ndarray,
+    std: np.ndarray,
+    max_samples: int = 256,
+) -> Path:
+    """Export QDQ symmetric QInt8 embedder ONNX for TensorRT INT8 Tensor Core fusion."""
+    from onnxruntime.quantization.shape_inference import quant_pre_process
+
+    prep_path = int8_path.with_name(int8_path.stem + "_prep.onnx")
+    quant_pre_process(str(fp32_path), str(prep_path), skip_symbolic_shape=True, auto_merge=True)
+    model = onnx.shape_inference.infer_shapes(onnx.load(str(prep_path)))
+    onnx.save(model, str(prep_path))
+    input_name = model.graph.input[0].name
+    tensors = _collect_embedder_calib_tensors(
+        crop_paths, input_size=input_size, mean=mean, std=std, max_samples=max_samples
+    )
+    if not tensors:
+        raise RuntimeError("No calibration crops found for embedder QDQ INT8 PTQ.")
+
+    exclude_nodes = [
+        node.name
+        for node in model.graph.node
+        if node.name
+        and any(tag in node.name.lower() for tag in ("head", "gemm", "matmul", "lpnorm", "reducel2", "div"))
+    ]
+    reader = _DictDataReader(input_name, tensors)
+    quantize_static(
+        model_input=str(prep_path),
+        model_output=str(int8_path),
+        calibration_data_reader=reader,
+        quant_format=QuantFormat.QDQ,
+        activation_type=QuantType.QInt8,
+        weight_type=QuantType.QInt8,
+        calibrate_method=CalibrationMethod.Entropy,
+        op_types_to_quantize=["Conv"],
+        nodes_to_exclude=exclude_nodes,
+        per_channel=True,
+        extra_options={
+            "ActivationSymmetric": True,
+            "WeightSymmetric": True,
+            "QuantizeBias": False,
+        },
+    )
+    prep_path.unlink(missing_ok=True)
     return int8_path
 
 
@@ -431,6 +625,7 @@ def build_release_bundle(
     ocr_fp32_ckpt: Optional[Path] = None,
     ocr_qat_ckpt: Optional[Path] = None,
     ocr_calib_strips_dir: Optional[Path] = None,
+    include_trt_int8: bool = False,
 ) -> Path:
     output_dir.mkdir(parents=True, exist_ok=True)
     tmp_fp32 = output_dir / "_tmp_fp32"
@@ -632,6 +827,39 @@ def build_release_bundle(
         },
     }
 
+    if include_trt_int8:
+        det_trt_qdq = quantize_detector_qdq(det_fp32, tmp_fp32 / "detector_trt_qdq_nchw.onnx", calib_imgs)
+        det_trt_int8 = fold_uint8_nhwc_file(
+            det_trt_qdq,
+            output_dir / "detector_trt_int8.onnx",
+            mean_rgb=(0.0, 0.0, 0.0),
+            std_rgb=(1.0, 1.0, 1.0),
+            bgr_to_rgb=True,
+            dynamic_hw=False,
+        )
+        emb_trt_qdq = quantize_embedder_qdq(
+            emb_fp32,
+            tmp_fp32 / "embedder_trt_qdq_nchw.onnx",
+            calib_crops,
+            input_size=input_size,
+            mean=mean,
+            std=std,
+        )
+        emb_trt_int8 = fold_uint8_nhwc_file(
+            emb_trt_qdq,
+            output_dir / "embedder_trt_int8.onnx",
+            mean_rgb=emb_mean_rgb,
+            std_rgb=emb_std_rgb,
+            bgr_to_rgb=True,
+            dynamic_hw=False,
+        )
+        # Keep OCR recognition in FP16 on TensorRT to preserve CTC logit fidelity
+        manifest["bundles"]["trt_int8"] = {
+            "detector": _entry(det_trt_int8, input_name="images", input_layout="nhwc_uint8"),
+            "embedder": _entry(emb_trt_int8, input_name="images", input_layout="nhwc_uint8"),
+            "ocr_rec": _entry(ocr_fp16, input_name="x", input_layout="nhwc_uint8"),
+        }
+
     shutil.rmtree(tmp_fp32, ignore_errors=True)
     manifest_path = output_dir / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -654,6 +882,7 @@ def main():
     parser.add_argument("--calib-images-dir", type=Path, required=True)
     parser.add_argument("--calib-crops-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--include-trt-int8", action="store_true")
     args = parser.parse_args()
 
     build_release_bundle(
@@ -670,6 +899,7 @@ def main():
         calib_images_dir=args.calib_images_dir,
         calib_crops_dir=args.calib_crops_dir,
         output_dir=args.output_dir,
+        include_trt_int8=args.include_trt_int8,
     )
 
 

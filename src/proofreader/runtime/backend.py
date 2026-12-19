@@ -190,6 +190,14 @@ class RuntimeBackend:
             if enable_cuda_graph:
                 opts["enable_cuda_graph"] = "1"
             return opts
+        if provider == "OpenVINOExecutionProvider":
+            ov_cache = self.cache_dir / "ov_cache"
+            ov_cache.mkdir(parents=True, exist_ok=True)
+            return {
+                "device_type": "CPU_FP32" if (precision or self.precision) == "fp32" else "CPU",
+                "num_of_threads": _physical_cpu_count(),
+                "cache_dir": str(ov_cache),
+            }
         return {}
 
     def _select_provider(self) -> ProviderSelection:
