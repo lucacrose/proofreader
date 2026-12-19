@@ -1637,6 +1637,39 @@ class TestSubcenterEmbedderAndBatchEngine(unittest.TestCase):
         self.assertEqual(call_count["n"], 2)
         self.assertEqual(item_res[0].text, "Evil Skeptic")
 
+    def test_robux_low_conf_line_orphan_guard_and_missing_value_recovery(self):
+        from proofreader.pipeline.resolver import SpatialResolver
+
+        res = SpatialResolver(recover_missing_rois=True)
+        dets = [
+            Detection(6, "incoming_header", 0.95, (20, 450, 180, 485), (0.03, 0.56, 0.26, 0.61)),
+            # Weak outgoing robux_line (Total RAP false positive) -> rejected (< 0.40)
+            Detection(3, "robux_line", 0.37, (20, 310, 600, 355), (0.03, 0.39, 0.86, 0.44)),
+            Detection(4, "robux_value", 0.45, (520, 316, 595, 348), (0.74, 0.40, 0.85, 0.44)),
+            # Confident incoming robux_line with missing robux_value -> recovered via _DEFAULT_ROBUX_VAL_REL
+            Detection(3, "robux_line", 0.95, (20, 650, 600, 695), (0.03, 0.81, 0.86, 0.87)),
+        ]
+        lay = res.resolve(dets, image_size=(700, 800))
+        self.assertIsNone(lay.outgoing_robux)
+        self.assertIsNotNone(lay.incoming_robux)
+        self.assertIsNotNone(lay.incoming_robux.value)
+
+        # Mid-confidence truly orphan robux_value (USD/Total Value row, no robux_line) -> rejected (< 0.82)
+        dets_orphan_low = [
+            Detection(6, "incoming_header", 0.95, (20, 450, 180, 485), (0.03, 0.56, 0.26, 0.61)),
+            Detection(4, "robux_value", 0.77, (500, 310, 580, 340), (0.71, 0.39, 0.83, 0.43)),
+        ]
+        lay_low = res.resolve(dets_orphan_low, image_size=(700, 800))
+        self.assertIsNone(lay_low.outgoing_robux)
+
+        # High-confidence orphan robux_value (>= 0.82) -> kept
+        dets_orphan_hi = [
+            Detection(6, "incoming_header", 0.95, (20, 450, 180, 485), (0.03, 0.56, 0.26, 0.61)),
+            Detection(4, "robux_value", 0.88, (500, 310, 580, 340), (0.71, 0.39, 0.83, 0.43)),
+        ]
+        lay_hi = res.resolve(dets_orphan_hi, image_size=(700, 800))
+        self.assertIsNotNone(lay_hi.outgoing_robux)
+
 
 if __name__ == "__main__":
     unittest.main()

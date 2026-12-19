@@ -122,7 +122,7 @@ class SpatialResolver:
 
     _DEFAULT_THUMB_REL = (0.021, 0.000, 0.958, 0.625)
     _DEFAULT_NAME_REL = (0.103, 0.608, 0.882, 0.207)
-    _DEFAULT_ROBUX_VAL_REL = (0.850, 0.160, 0.140, 0.640)
+    _DEFAULT_ROBUX_VAL_REL = (0.850, 0.100, 0.150, 0.800)
 
     def __init__(
         self,
@@ -580,8 +580,12 @@ class SpatialResolver:
         outgoing_robux: Optional[ResolvedRobuxBox] = None
         incoming_robux: Optional[ResolvedRobuxBox] = None
         claimed_val_boxes = set()
-        # robux_lines are already sorted by confidence descending; keep highest-confidence per side
+        # Filter weak robux_line detections (e.g., Total RAP/Value bars misclassified as Robux rows)
+        valid_robux_lines = [ln for ln in robux_lines if ln.confidence >= 0.40]
+        # Pass 1: strict IoA pairing (robux_lines are sorted by confidence descending)
         for idx, line in enumerate(robux_lines):
+            if line.confidence < 0.40:
+                continue
             val_box = robux_val_assign.get(idx)
             if val_box is None:
                 continue
@@ -594,10 +598,53 @@ class SpatialResolver:
                 if incoming_robux is None:
                     incoming_robux = resolved_robux
 
-        # Recover confident orphan robux_value detections if its parent robux_line was missed
+        # Pass 2: associate unclaimed robux_values that slightly protrude past a real robux_line
         if self.recover_missing_rois:
+            for line in valid_robux_lines:
+                is_out = _center_y(line) < split_y
+                if (is_out and outgoing_robux is not None) or (not is_out and incoming_robux is not None):
+                    continue
+                lx1, ly1, lx2, ly2 = line.bbox_xyxy
+                lh = max(1, ly2 - ly1)
+                best_val: Optional[Detection] = None
+                for val in robux_values:
+                    if val.bbox_xyxy in claimed_val_boxes or val.confidence < 0.25:
+                        continue
+                    vx1, vy1, vx2, vy2 = val.bbox_xyxy
+                    v_ov = max(0, min(ly2, vy2) - max(ly1, vy1)) / float(max(1, min(lh, vy2 - vy1)))
+                    ioa_l = compute_ioa(val.bbox_xyxy, line.bbox_xyxy)
+                    if ioa_l >= 0.25 or (v_ov >= 0.50 and lx1 <= vx1 <= lx2 + 2 * lh and vx2 <= lx2 + 4 * lh):
+                        if best_val is None or val.confidence > best_val.confidence:
+                            best_val = val
+                if best_val is not None:
+                    claimed_val_boxes.add(best_val.bbox_xyxy)
+                    rb = ResolvedRobuxBox(line=line, value=best_val)
+                    if is_out:
+                        outgoing_robux = rb
+                    else:
+                        incoming_robux = rb
+
+            # Pass 3: recover very confident robux_line rows whose robux_value box was missed
+            for line in valid_robux_lines:
+                if line.confidence < 0.85:
+                    continue
+                is_out = _center_y(line) < split_y
+                if (is_out and outgoing_robux is not None) or (not is_out and incoming_robux is not None):
+                    continue
+                syn_val = self._clip_det(
+                    4, "robux_value", self._apply_rel_box(line.bbox_xyxy, rbx_rel), image_size, 0.0
+                )
+                if syn_val is not None:
+                    rb = ResolvedRobuxBox(line=line, value=syn_val)
+                    if is_out:
+                        outgoing_robux = rb
+                    else:
+                        incoming_robux = rb
+
+            # Pass 4: recover only very confident truly-orphan robux_value detections
+            # (rejects mid-confidence USD/Total Value rows lacking any robux_line anchor)
             for val in robux_values:
-                if val.bbox_xyxy in claimed_val_boxes or val.confidence < 0.45:
+                if val.bbox_xyxy in claimed_val_boxes or val.confidence < 0.82:
                     continue
                 is_out = _center_y(val) < split_y
                 if is_out and outgoing_robux is None:

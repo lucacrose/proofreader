@@ -360,13 +360,13 @@ class TradeEngine:
             x2 = min(w, max(vx2, min(lx2, vx2 + px_right)))
             y2 = min(h, max(vy2, min(ly2, vy2 + py)))
         else:
-            px_left = max(3, int(round(0.06 * bw)))
-            px_right = max(3, int(round(0.08 * bw)))
-            py = max(2, int(round(0.08 * bh)))
+            px_left = 3
+            px_right = 3
+            py = 3
             x1 = max(0, max(min(vx1, lx1), vx1 - px_left))
-            y1 = max(0, max(min(vy1, ly1), vy1 - py))
-            x2 = min(w, max(vx2, min(lx2, vx2 + px_right)))
-            y2 = min(h, max(vy2, min(ly2, vy2 + py)))
+            y1 = max(0, vy1 - py)
+            x2 = min(w, vx2 + px_right)
+            y2 = min(h, vy2 + py)
         if x2 <= x1 or y2 <= y1:
             return None
         crop = image[y1:y2, x1:x2]
