@@ -1018,29 +1018,51 @@ class TestSubcenterEmbedderAndBatchEngine(unittest.TestCase):
                 else:
                     iob.out_ov = _FakeOrtValue(out)
 
+            def run(self, _out, feed):
+                arr = next(iter(feed.values()))
+                val = np.sum(arr, axis=(1, 2, 3), dtype=np.float32)
+                return [np.stack([val, val + 1.0], axis=1)]
+
         with patch.object(backend_mod.ort, "OrtValue", _FakeOrtValue):
-            # 1) TensorRT host-buffer reuse + immutability guard
+            # 1) TensorRT stays on direct session.run (faster single-image P50 & stream latency)
             sess_trt = _FakeSession()
             runner_trt = IOBindingSession(sess_trt, "TensorrtExecutionProvider")
-            self.assertTrue(runner_trt.use_iobinding)
+            self.assertFalse(runner_trt.use_iobinding)
             x1 = np.ones((1, 4, 4, 3), dtype=np.uint8)
             x2 = np.full((1, 4, 4, 3), 2, dtype=np.uint8)
-            y1 = runner_trt.run(x1)
-            np.testing.assert_allclose(y1, [[48.0, 49.0]])
-            y1[:] = -999.0  # Caller mutation must NOT poison cached host output buffer
-            y2 = runner_trt.run(x2)
-            np.testing.assert_allclose(y2, [[96.0, 97.0]])
-            self.assertEqual(sess_trt.bind_creates, 2)  # tmp discovery + 1 cached persistent binding
-            runner_trt.run(x1)
-            self.assertEqual(sess_trt.bind_creates, 2)  # Persistent binding reused
+            y_trt = runner_trt.run(x1)
+            np.testing.assert_allclose(y_trt, [[48.0, 49.0]])
+            self.assertEqual(sess_trt.run_iob_calls, 0)
 
-            # 2) CUDA Graph GPU-output pre-allocation without extra discovery pass
+            # 2) CUDA host-buffer reuse + back-to-back buffer safety & immutability guard
+            sess_cuda = _FakeSession()
+            runner_cuda = IOBindingSession(sess_cuda, "CUDAExecutionProvider")
+            self.assertTrue(runner_cuda.use_iobinding)
+            y1 = runner_cuda.run(x1)
+            y2 = runner_cuda.run(x2)
+            # Back-to-back call with x2 must NOT overwrite previously returned y1
+            np.testing.assert_allclose(y1, [[48.0, 49.0]])
+            np.testing.assert_allclose(y2, [[96.0, 97.0]])
+            # Run cached path twice and mutate returned buffer
+            y1_cached = runner_cuda.run(x1)
+            y2_cached = runner_cuda.run(x2)
+            np.testing.assert_allclose(y1_cached, [[48.0, 49.0]])
+            np.testing.assert_allclose(y2_cached, [[96.0, 97.0]])
+            y2_cached[:] = -999.0  # Caller mutation must NOT poison cached host output buffer
+            y3 = runner_cuda.run(x2)
+            np.testing.assert_allclose(y3, [[96.0, 97.0]])
+            self.assertEqual(sess_cuda.bind_creates, 2)  # tmp discovery + 1 cached persistent binding
+
+            # 3) CUDA Graph GPU-output pre-allocation without extra discovery pass
             sess_cg = _FakeSession()
             runner_cg = IOBindingSession(sess_cg, "CUDAExecutionProvider", use_gpu_output=True)
             y_cg1 = runner_cg.run(x1)
-            y_cg1[:] = -1.0
             y_cg2 = runner_cg.run(x2)
+            np.testing.assert_allclose(y_cg1, [[48.0, 49.0]])
             np.testing.assert_allclose(y_cg2, [[96.0, 97.0]])
+            y_cg1[:] = -1.0
+            y_cg3 = runner_cg.run(x2)
+            np.testing.assert_allclose(y_cg3, [[96.0, 97.0]])
             self.assertEqual(sess_cg.bind_creates, 1)
 
     def test_parallel_letterbox_parity_and_robux_greedy_skip(self):
@@ -1302,6 +1324,136 @@ class TestSubcenterEmbedderAndBatchEngine(unittest.TestCase):
             [p.outgoing.items[0].id for p in streamed],
             [p.outgoing.items[0].id for p in expected],
         )
+
+    def test_determinism_letterbox_reuse_and_cudnn_search_forwarding(self):
+        import os
+        import subprocess
+        import sys
+        from types import SimpleNamespace
+        from proofreader.assets import compute_sha256
+
+        # 1) Trigram shortlist & fusion tie-breaking must be invariant to PYTHONHASHSEED
+        snippet = (
+            "import json; from proofreader.pipeline.fusion import FusionConfig, MultimodalFusion; "
+            "db=[{'id': 200+i, 'name': f'Item {chr(65+(i%26))} {i:03d}'} for i in range(120)]; "
+            "f=MultimodalFusion(db, {r['id']: i for i, r in enumerate(db)}, FusionConfig()); "
+            "p=f.fuse_item(det_confidence=0.9, card_bbox=(0,0,10,10), thumb_bbox=None, "
+            "name_bbox=(0,0,10,10), visual=None, ocr_raw_text='Item Z Q', ocr_confidence=0.6, "
+            "ocr_triggered=True, top_k=5); "
+            "print(json.dumps([(c.id, round(c.confidence, 8)) for c in p.top_k]))"
+        )
+        outs = []
+        for seed in ("1", "42"):
+            env = dict(os.environ)
+            env["PYTHONHASHSEED"] = seed
+            env["PYTHONPATH"] = str(Path("src").resolve())
+            proc = subprocess.run(
+                [sys.executable, "-c", snippet],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            outs.append(proc.stdout.strip())
+        self.assertEqual(outs[0], outs[1])
+
+        # 2) TradeEngine(warmup=False) vs TradeEngine(warmup=True) produce identical predictions
+        rel_dir = Path("src/assets/release_v2")
+        ex_img = Path("docs/assets/example.png")
+        if (rel_dir / "manifest.json").exists() and ex_img.exists():
+            e_cold = TradeEngine(device="cpu", bundle_dir=rel_dir, top_k=5, warmup=False)
+            p_cold = e_cold.analyze(ex_img, top_k=5)
+            e_cold.close()
+            e_warm = TradeEngine(device="cpu", bundle_dir=rel_dir, top_k=5, warmup=True)
+            p_warm = e_warm.analyze(ex_img, top_k=5)
+            e_warm.close()
+            self.assertEqual(p_cold.split_method, p_warm.split_method)
+            self.assertEqual(p_cold.outgoing.robux_value, p_warm.outgoing.robux_value)
+            self.assertEqual(p_cold.incoming.robux_value, p_warm.incoming.robux_value)
+            self.assertEqual(
+                [(i.id, i.card_bbox, i.ocr_raw_text) for i in p_cold.outgoing.items],
+                [(i.id, i.card_bbox, i.ocr_raw_text) for i in p_warm.outgoing.items],
+            )
+            self.assertEqual(
+                [(i.id, i.card_bbox, i.ocr_raw_text) for i in p_cold.incoming.items],
+                [(i.id, i.card_bbox, i.ocr_raw_text) for i in p_warm.incoming.items],
+            )
+
+        # 3) Letterbox canvas reuse clears all border bands across landscape <-> portrait flips
+        captured = []
+
+        class _CapDetSess:
+            def get_inputs(self):
+                return [SimpleNamespace(name="images", type="tensor(uint8)", shape=["batch", 640, 640, 3])]
+
+            def get_outputs(self):
+                return [SimpleNamespace(name="output0")]
+
+            def run(self, _out, feed):
+                captured.append(feed["images"][0].copy())
+                return [np.zeros((1, 10, 6), dtype=np.float32)]
+
+        det_backend = MagicMock()
+        det_backend.selection = SimpleNamespace(provider="CPUExecutionProvider")
+        det_backend.create_session.return_value = (_CapDetSess(), "CPUExecutionProvider")
+        det = ONNXDetector(Path("dummy.onnx"), det_backend)
+        det.detect(np.full((1080, 1920, 3), 255, dtype=np.uint8))  # white landscape (top/bottom pad)
+        det.detect(np.full((1600, 720, 3), 0, dtype=np.uint8))     # black portrait (left/right pad)
+        det.detect(np.full((1080, 1920, 3), (0, 0, 255), dtype=np.uint8))  # red landscape
+
+        gray = np.array([114, 114, 114], dtype=np.uint8)
+        # First & third landscape images: 640x360 centered -> y in [0, 140) and [500, 640) must be pure gray
+        for idx in (0, 2):
+            self.assertTrue(np.all(captured[idx][:140, :, :] == gray))
+            self.assertTrue(np.all(captured[idx][500:, :, :] == gray))
+        # Second portrait image: 288x640 centered -> x in [0, 176) and [464, 640) must be pure gray
+        self.assertTrue(np.all(captured[1][:, :176, :] == gray))
+        self.assertTrue(np.all(captured[1][:, 464:, :] == gray))
+
+        # 4) TradeEngine forwards cudnn_search="EXHAUSTIVE" on warmup=True and "HEURISTIC" on warmup=False
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp)
+            names = [
+                "detector_fp16.onnx", "embedder_fp16.onnx", "ocr_rec_fp16.onnx",
+                "prototypes.npz", "fusion_config.json", "ocr_vocab.txt", "item_database.json",
+            ]
+            entries = {}
+            for n in names:
+                p = bdir / n
+                if n.endswith(".json"):
+                    p.write_text('[{"id": 101, "name": "Test"}]' if "item_" in n else "{}", encoding="utf-8")
+                else:
+                    p.write_bytes(b"ok")
+                entries[n] = {"filename": n, "size": p.stat().st_size, "sha256": compute_sha256(p)}
+            manifest = {
+                "version": "2.0.0",
+                "shared": {k: entries[k] for k in ("prototypes.npz", "fusion_config.json", "ocr_vocab.txt", "item_database.json")},
+                "bundles": {
+                    "fp16": {
+                        "detector": entries["detector_fp16.onnx"],
+                        "embedder": entries["embedder_fp16.onnx"],
+                        "ocr_rec": entries["ocr_rec_fp16.onnx"],
+                    }
+                },
+            }
+            (bdir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+            seen_cudnn = []
+
+            def _make_rb(device="auto", precision="auto", cache_dir=None, cudnn_search="HEURISTIC"):
+                seen_cudnn.append((device, precision, cudnn_search))
+                m = MagicMock(precision=precision)
+                m.selection = MagicMock(provider="CUDAExecutionProvider", bundle_precision="fp16")
+                return m
+
+            with patch("proofreader.engine.RuntimeBackend", side_effect=_make_rb), \
+                 patch("proofreader.engine.ONNXDetector", return_value=MagicMock(provider="CUDAExecutionProvider", input_size=(640, 640))), \
+                 patch("proofreader.engine.VisualEmbedder", return_value=MagicMock(provider="CUDAExecutionProvider", id_to_index={101: 0}, input_size=(160, 160))), \
+                 patch("proofreader.engine.ONNXTextRecognizer", return_value=MagicMock(provider="CUDAExecutionProvider")):
+                TradeEngine(device="cuda", precision="fp16", bundle_dir=bdir, warmup=False)
+                TradeEngine(device="cuda", precision="fp16", bundle_dir=bdir, warmup=True)
+
+            self.assertEqual(seen_cudnn, [("cuda", "fp16", "HEURISTIC"), ("cuda", "fp16", "EXHAUSTIVE")])
 
 
 if __name__ == "__main__":

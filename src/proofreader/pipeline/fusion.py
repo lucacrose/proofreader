@@ -172,7 +172,7 @@ class MultimodalFusion:
                 counts[idx] = counts.get(idx, 0) + 1
         if len(counts) < 8:
             return list(range(len(self.item_names)))
-        ranked = sorted(counts.items(), key=lambda kv: kv[1], reverse=True)[:pre_k]
+        ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:pre_k]
         return [idx for idx, _ in ranked]
 
     def ocr_top_k(self, raw_text: str, limit: int = CANDIDATE_POOL_K) -> list[tuple[int, float]]:
@@ -205,7 +205,7 @@ class MultimodalFusion:
             for iid in self.name_to_ids.get(name.lower().strip(), []):
                 scores_by_id[iid] = max(scores_by_id.get(iid, 0.0), norm_score)
 
-        ranked = sorted(scores_by_id.items(), key=lambda x: x[1], reverse=True)
+        ranked = sorted(scores_by_id.items(), key=lambda x: (-x[1], x[0]))
         return ranked[:limit]
 
     @staticmethod
@@ -472,7 +472,7 @@ class MultimodalFusion:
             (float(probs[idx]), cid, v_prob, v_cos, o_score)
             for idx, (_, cid, v_prob, v_cos, o_score) in enumerate(cand_entries)
         ]
-        paired.sort(key=lambda x: x[0], reverse=True)
+        paired.sort(key=lambda x: (-x[0], x[1]))
 
         candidates = [
             ItemCandidate(

@@ -360,8 +360,9 @@ class IOBindingSession:
         self.use_gpu_output = bool(use_gpu_output)
         outputs = session.get_outputs() if hasattr(session, "get_outputs") else []
         inputs = session.get_inputs() if hasattr(session, "get_inputs") else []
+        # Keep TensorRT on direct session.run (lower single-image P50 & stream latency than IOBinding).
         self.use_iobinding = (
-            provider in ("CUDAExecutionProvider", "TensorrtExecutionProvider")
+            provider == "CUDAExecutionProvider"
             and hasattr(session, "io_binding")
             and hasattr(ort, "OrtValue")
             and bool(outputs)

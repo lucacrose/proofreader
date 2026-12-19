@@ -101,7 +101,11 @@ class TradeEngine:
         warmup: bool = False,
     ):
         self.default_top_k = top_k
-        self.backend = RuntimeBackend(device=device, precision=precision)
+        self.backend = RuntimeBackend(
+            device=device,
+            precision=precision,
+            cudnn_search="EXHAUSTIVE" if warmup else "HEURISTIC",
+        )
         bundle_mgr = AssetManager(bundle_dir=bundle_dir)
         bundle_prec = self.backend.selection.bundle_precision
         if (
