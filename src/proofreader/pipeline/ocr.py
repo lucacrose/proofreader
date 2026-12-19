@@ -1215,16 +1215,20 @@ class ONNXTextRecognizer:
                     res = self._combine_line_results(line_res)
             item_results.append(res)
 
-            # Adaptive split-seam fallback only on genuinely legible uncertain crops (skip dark-occluded noise)
+            # Adaptive split-seam fallback on uncertain crops or wide mis-split single-line crops
             in_trie = trie is not None and res.text.lower() in trie.exact_lower
-            if item_idx < len(item_name_crops) and 0.20 <= res.confidence < 0.60 and not in_trie:
+            if item_idx < len(item_name_crops) and not in_trie and 0.20 <= res.confidence < 0.90:
                 crop = item_name_crops[item_idx]
                 ch, cw = crop.shape[:2]
-                if n_lines >= 2 and (len(res.text) < 4 or res.confidence < 0.52):
+                if n_lines >= 2 and (
+                    len(res.text) < 4
+                    or res.confidence < 0.52
+                    or (cw / float(max(1, ch))) >= 3.5
+                ):
                     fb_s = len(fallback_strips)
                     fallback_strips.append(crop)
                     fallback_jobs.append((item_idx, fb_s, fb_s + 1))
-                elif n_lines == 1 and ch >= 26 and (cw / float(max(1, ch))) <= 5.5:
+                elif n_lines == 1 and res.confidence < 0.60 and ch >= 26 and (cw / float(max(1, ch))) <= 5.5:
                     mid = ch // 2
                     fb_s = len(fallback_strips)
                     fallback_strips.append(crop[: min(ch, mid + 2), :])

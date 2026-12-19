@@ -306,6 +306,22 @@ class TradeEngine:
         return crop if crop.size > 0 else None
 
     @staticmethod
+    def _is_blank_thumbnail_crop(crop: np.ndarray) -> bool:
+        """Detect unloaded flat placeholder thumbnails (ignoring corner badges & #serial overlays)."""
+        h, w = crop.shape[:2]
+        if h < 12 or w < 12:
+            return False
+        inner = crop[
+            int(0.18 * h) : max(int(0.18 * h) + 1, int(0.75 * h)),
+            int(0.18 * w) : max(int(0.18 * w) + 1, int(0.82 * w)),
+        ]
+        if inner.size == 0:
+            return False
+        gray = cv2.cvtColor(inner, cv2.COLOR_BGR2GRAY) if inner.ndim == 3 else inner
+        p05, p95 = np.percentile(gray, (5, 95))
+        return float(p95 - p05) <= 2.0
+
+    @staticmethod
     def _crop_robux_value(
         image: np.ndarray,
         rbox: ResolvedRobuxBox,
@@ -464,14 +480,21 @@ class TradeEngine:
         t0 = time.perf_counter()
         all_thumb_crops: list[np.ndarray] = []
         all_thumb_keys: list[tuple[int, str, int]] = []
+        blank_thumb_keys: list[set[tuple[str, int]]] = [set() for _ in range(n)]
         for img_idx, (img_np, cards) in enumerate(zip(images_np, cards_by_img)):
             for side_name, idx, rc in cards:
                 if rc.thumb is not None:
                     crop = self._safe_crop(img_np, rc.thumb.bbox_xyxy, pad=0)
-                    # Skip synthetic blank-rectangle ROIs so occluded thumbnails don't pollute visual matching
-                    if crop is not None and (rc.thumb.confidence > 0.0 or float(np.std(crop)) >= 14.0):
-                        all_thumb_crops.append(crop)
-                        all_thumb_keys.append((img_idx, side_name, idx))
+                    if crop is None:
+                        continue
+                    # Skip unloaded flat placeholder thumbnails and synthetic blank ROIs
+                    if self._is_blank_thumbnail_crop(crop) or (
+                        rc.thumb.confidence <= 0.0 and float(np.std(crop)) < 14.0
+                    ):
+                        blank_thumb_keys[img_idx].add((side_name, idx))
+                        continue
+                    all_thumb_crops.append(crop)
+                    all_thumb_keys.append((img_idx, side_name, idx))
 
         visual_by_img: list[dict[tuple[str, int], VisualMatchResult]] = [{} for _ in range(n)]
         if all_thumb_crops:
@@ -569,13 +592,15 @@ class TradeEngine:
             triggered_keys = ocr_triggered_by_img[img_idx]
 
             side_items: dict[str, list[ItemPrediction]] = {"outgoing": [], "incoming": []}
+            blank_keys = blank_thumb_keys[img_idx]
             for side_name, idx, rc in cards:
                 key = (side_name, idx)
                 ocr_res = ocr_item_map.get(key)
+                is_blank_thumb = key in blank_keys
                 pred_item = self.fusion.fuse_item(
                     det_confidence=rc.card.confidence,
                     card_bbox=rc.card.bbox_xyxy,
-                    thumb_bbox=rc.thumb.bbox_xyxy if rc.thumb else None,
+                    thumb_bbox=None if is_blank_thumb else (rc.thumb.bbox_xyxy if rc.thumb else None),
                     name_bbox=rc.name.bbox_xyxy if rc.name else None,
                     visual=vis_map.get(key),
                     ocr_raw_text=ocr_res.text if ocr_res else None,
@@ -583,11 +608,16 @@ class TradeEngine:
                     ocr_triggered=(key in triggered_keys),
                     top_k=top_k,
                     ocr_hypotheses=ocr_res.hypotheses if ocr_res else None,
-                    thumb_confidence=rc.thumb.confidence if rc.thumb else 0.0,
+                    thumb_confidence=0.0 if is_blank_thumb else (rc.thumb.confidence if rc.thumb else 0.0),
                 )
                 if (
                     pred_item.decision_source == "unresolved"
-                    and not (rc.thumb is not None and rc.thumb.confidence > 0.0 and key in vis_map)
+                    and not (
+                        not is_blank_thumb
+                        and rc.thumb is not None
+                        and rc.thumb.confidence > 0.0
+                        and key in vis_map
+                    )
                 ):
                     continue
                 side_items[side_name].append(pred_item)

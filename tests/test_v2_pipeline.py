@@ -550,6 +550,8 @@ class TestSubcenterEmbedderAndBatchEngine(unittest.TestCase):
         eng.ocr.parse_robux_int = ONNXTextRecognizer.parse_robux_int
 
         imgs = [np.zeros((600, 800, 3), dtype=np.uint8) for _ in range(3)]
+        for im in imgs:
+            im[80:140, 40:110] = 200  # non-blank mock thumbnail texture
         preds = eng.analyze_batch(imgs, conf_threshold=0.25, top_k=3)
 
         self.assertEqual(len(preds), 3)
@@ -1142,6 +1144,8 @@ class TestSubcenterEmbedderAndBatchEngine(unittest.TestCase):
             parse_robux_int=ONNXTextRecognizer.parse_robux_int,
         )
         imgs = [np.full((600, 800, 3), i * 10, dtype=np.uint8) for i in range(5)]
+        for im in imgs:
+            im[80:140, 40:110] = 200  # non-blank mock thumbnail texture
         single_ids = [eng.analyze(im).outgoing.items[0].id for im in imgs]
         batch_preds = eng.analyze_batch(imgs)
         eng.close()
@@ -1310,6 +1314,8 @@ class TestSubcenterEmbedderAndBatchEngine(unittest.TestCase):
         )
 
         imgs = [np.full((300, 400, 3), i * 7, dtype=np.uint8) for i in range(11)]
+        for im in imgs:
+            im[35:65, 30 + int(im[0, 0, 0]):90 + int(im[0, 0, 0])] = 200  # keep [0,0,0] pixel intact
         expected = [eng.analyze(im) for im in imgs]
         # Pass generator (non-list iterable) with batch_size=4 to cover partial tail chunk + prefetch
         streamed = list(eng.analyze_stream((im for im in imgs), batch_size=4))
@@ -1590,6 +1596,46 @@ class TestSubcenterEmbedderAndBatchEngine(unittest.TestCase):
         lay_cap = res.resolve(dets_5, image_size=(700, 700))
         self.assertEqual(len(lay_cap.outgoing_cards), 4)
         self.assertTrue(all(c.thumb is not None for c in lay_cap.outgoing_cards))
+
+    def test_blank_placeholder_thumb_guard_and_wide_unsplit_ocr_fallback(self):
+        from proofreader.pipeline.ocr import OCRTextResult
+
+        # Flat unloaded thumbnail (even with bright corner badge) -> True (skip visual embedding)
+        blank = np.full((120, 120, 3), 48, dtype=np.uint8)
+        blank[95:115, 8:40] = 240  # bottom #serial badge
+        blank[8:28, 8:28] = 200    # top-left chart icon
+        self.assertTrue(TradeEngine._is_blank_thumbnail_crop(blank))
+
+        # Real item with center visual texture -> False
+        textured = np.full((120, 120, 3), 48, dtype=np.uint8)
+        textured[35:60, 40:80] = (0, 0, 220)
+        self.assertFalse(TradeEngine._is_blank_thumbnail_crop(textured))
+
+        # Wide mis-split single-line crop ("moo Evil Skeptic" conf=0.79) triggers unsplit fallback -> exact catalog hit
+        rec = ONNXTextRecognizer.__new__(ONNXTextRecognizer)
+        rec.vocab = ["<blank>"] + list("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz ")
+        rec.use_beam_search = True
+        rec.set_item_names(["Evil Skeptic", "Evil Skeptic Face"])
+        call_count = {"n": 0}
+
+        def _fake_infer(strips):
+            call_count["n"] += 1
+            return [np.zeros((10, len(rec.vocab)), dtype=np.float32) for _ in strips]
+
+        def _fake_joint(_pair):
+            return OCRTextResult("moo Evil Skeptic", 0.79, [0.79] * 16, [("moo Evil Skeptic", 1.0)])
+
+        def _fake_ctc(_arr, masked_robux=False, use_beam=None):
+            return OCRTextResult("Evil Skeptic", 0.99, [0.99] * 12, [("Evil Skeptic", 1.0)])
+
+        wide_crop = np.zeros((38, 217, 3), dtype=np.uint8)
+        with patch("proofreader.pipeline.ocr._split_multiline_crop", return_value=[wide_crop[:15], wide_crop[15:]]), \
+             patch.object(rec, "_run_bucketed_inference", side_effect=_fake_infer), \
+             patch.object(rec, "_decode_multiline_joint", side_effect=_fake_joint), \
+             patch.object(rec, "_decode_ctc", side_effect=_fake_ctc):
+            item_res, _ = rec.recognize_batch([wide_crop], [])
+        self.assertEqual(call_count["n"], 2)
+        self.assertEqual(item_res[0].text, "Evil Skeptic")
 
 
 if __name__ == "__main__":
