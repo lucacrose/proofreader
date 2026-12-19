@@ -143,13 +143,17 @@ class MultimodalFusion:
         ts_sc = float(fuzz.token_sort_ratio(cleaned_ocr, cand_proc)) / 100.0
         full_base = 0.70 * q_sc + 0.30 * ts_sc
         prefix_score = full_base
+        if len(cleaned_ocr) >= 4 and cand_proc.startswith(cleaned_ocr + " "):
+            # Clean word-prefix match when wrapped/trailing words are missing
+            full_base = max(full_base, 0.78)
+            prefix_score = max(prefix_score, 0.86)
         if is_truncated and len(cleaned_ocr) >= 4 and len(cand_proc) >= len(cleaned_ocr):
             prefix_exact = float(fuzz.ratio(cleaned_ocr, cand_proc[: len(cleaned_ocr)])) / 100.0
             window = cand_proc[: min(len(cand_proc), len(cleaned_ocr) + 2)]
             prefix_sloppy = float(fuzz.partial_ratio(cleaned_ocr, window)) / 100.0
             prefix_sim = max(prefix_exact, 0.96 * prefix_sloppy)
             if prefix_sim >= 0.80:
-                prefix_score = 0.98 * prefix_sim
+                prefix_score = max(prefix_score, 0.98 * prefix_sim)
         return full_base, prefix_score
 
     @staticmethod

@@ -1126,6 +1126,104 @@ class TestSubcenterEmbedderAndBatchEngine(unittest.TestCase):
         self.assertEqual(eng.detector.last_canvas_shape, (5, 640, 640, 3))
         self.assertEqual([p.outgoing.items[0].id for p in batch_preds], single_ids)
 
+    def test_joint_multiline_trie_continuation_and_price_line_drop(self):
+        rec = ONNXTextRecognizer.__new__(ONNXTextRecognizer)
+        rec.vocab = ["<blank>"] + list(
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 ,.-:/()"
+        )
+        rec.use_beam_search = True
+        rec.set_item_names(["Domino Crown", "Valkyrie Helm", "Icedagger"])
+        v_map = {ch: idx for idx, ch in enumerate(rec.vocab) if idx > 0}
+
+        def _make_seq(items):
+            expanded = []
+            prev_ch = None
+            for it in items:
+                ch = it[0] if isinstance(it, tuple) else it
+                if ch == prev_ch:
+                    expanded.append(None)  # CTC blank required between repeated characters
+                expanded.append(it)
+                prev_ch = ch
+            arr = np.full((len(expanded), len(rec.vocab)), 1e-4, dtype=np.float32)
+            for t, it in enumerate(expanded):
+                if it is None:
+                    arr[t, 0] = 0.99
+                elif isinstance(it, tuple):
+                    c1, p1, c2, p2 = it
+                    arr[t, v_map[c1]] = p1
+                    arr[t, v_map[c2]] = p2
+                else:
+                    arr[t, v_map[it]] = 0.99
+            return arr
+
+        # Line 1: "Domino", Line 2: ambiguous 'G'/'C' ("Grown"=0.49 vs "Crown"=0.47) -> joint trie picks "Domino Crown"
+        p1 = _make_seq(list("Domino"))
+        p2 = _make_seq([("G", 0.49, "C", 0.47), "r", "o", "w", "n"])
+        res_joint = rec._decode_multiline_joint([p1, p2])
+        self.assertEqual(res_joint.text, "Domino Crown")
+
+        # Duplicate price strip below valid catalog item name ("Icedagger" + "7,369") drops price line
+        p_name = _make_seq(list("Icedagger"))
+        p_price = _make_seq(list("7,369"))
+        res_drop = rec._decode_multiline_joint([p_name, p_price])
+        self.assertEqual(res_drop.text, "Icedagger")
+
+    def test_robux_tta_trigger_selection_and_b4_grid_prior(self):
+        from proofreader.pipeline.ocr import OCRTextResult
+        from proofreader.pipeline.resolver import ResolvedRobuxBox, SpatialResolver
+
+        # 1) TTA trigger gating: crisp high-conf skips; low-conf or single weak char triggers
+        self.assertFalse(TradeEngine._needs_robux_tta(OCRTextResult("12,500", 0.95, [0.95] * 6)))
+        self.assertTrue(TradeEngine._needs_robux_tta(OCRTextResult("12,500", 0.89, [0.89] * 6)))
+        self.assertTrue(TradeEngine._needs_robux_tta(OCRTextResult("12,500", 0.93, [0.75, 0.99, 0.99, 0.99, 0.99, 0.99])))
+        self.assertTrue(TradeEngine._needs_robux_tta(OCRTextResult("", 0.0, [])))
+
+        # 2) Selection guards: trim_left drops leading coin-like '8' only with >= +0.04 conf jump & >= 2 digits left
+        orig_coin = OCRTextResult("8773", 0.75, [0.60, 0.80, 0.82, 0.84])
+        trim_ok = OCRTextResult("773", 0.88, [0.88, 0.88, 0.88])
+        self.assertEqual(TradeEngine._select_best_robux_ocr(orig_coin, [("trim_left", trim_ok)]).text, "773")
+        trim_weak = OCRTextResult("773", 0.77, [0.77, 0.77, 0.77])
+        self.assertEqual(TradeEngine._select_best_robux_ocr(orig_coin, [("trim_left", trim_weak)]).text, "8773")
+        # Protect real high-conf leading digit against trim_left
+        orig_real = OCRTextResult("1250", 0.85, [0.85, 0.85, 0.85, 0.85])
+        trim_chop = OCRTextResult("250", 0.95, [0.95, 0.95, 0.95])
+        self.assertEqual(TradeEngine._select_best_robux_ocr(orig_real, [("trim_left", trim_chop)]).text, "1250")
+        # Wide crop beats default when higher confidence valid digits
+        wide_win = OCRTextResult("2,005", 0.92, [0.92] * 5)
+        self.assertEqual(TradeEngine._select_best_robux_ocr(orig_coin, [("wide", wide_win)]).text, "2,005")
+
+        # 3) _crop_robux_value modes produce valid sharpened crops
+        img = np.full((120, 200, 3), 120, dtype=np.uint8)
+        rbox = ResolvedRobuxBox(
+            line=Detection(3, "robux_line", 0.95, (20, 40, 140, 62), (0.1, 0.33, 0.7, 0.52)),
+            value=Detection(4, "robux_value", 0.90, (55, 42, 115, 60), (0.275, 0.35, 0.575, 0.5)),
+        )
+        c_wide = TradeEngine._crop_robux_value(img, rbox, pad_mode="wide", sharpen=True)
+        c_tight = TradeEngine._crop_robux_value(img, rbox, pad_mode="tight", sharpen=True)
+        c_trim = TradeEngine._crop_robux_value(img, rbox, pad_mode="trim_left", sharpen=True)
+        self.assertIsNotNone(c_wide)
+        self.assertGreaterEqual(c_wide.shape[0], 32)  # 2x cubic upscale for small <32px crops
+        self.assertIsNotNone(c_tight)
+        self.assertIsNotNone(c_trim)
+        self.assertLess(c_trim.shape[1], c_tight.shape[1])
+
+        # 4) B4 strict grid-prior [0.04, 0.12) admission: admits interior gap & child-backed slot 3, rejects empty slot
+        dets = [
+            Detection(0, "item_card", 0.98, (100, 100, 200, 240), (0.1, 0.1, 0.2, 0.24)),
+            Detection(0, "item_card", 0.98, (220, 100, 320, 240), (0.22, 0.1, 0.32, 0.24)),
+            Detection(0, "item_card", 0.98, (460, 100, 560, 240), (0.46, 0.1, 0.56, 0.24)),
+            # Interior gap card at conf 0.08 -> admitted
+            Detection(0, "item_card", 0.08, (340, 100, 440, 240), (0.34, 0.1, 0.44, 0.24)),
+            # Trailing slot card at conf 0.05 with 0.035 thumb -> admitted
+            Detection(0, "item_card", 0.05, (580, 100, 680, 240), (0.58, 0.1, 0.68, 0.24)),
+            Detection(1, "item_thumb", 0.035, (585, 102, 675, 190), (0.585, 0.102, 0.675, 0.19)),
+            # Far-off empty slot card at conf 0.05 without child -> rejected
+            Detection(0, "item_card", 0.05, (820, 100, 920, 240), (0.82, 0.1, 0.92, 0.24)),
+        ]
+        adm = SpatialResolver._admit_intra_panel(dets, anchor_conf=0.25, intra_conf=0.12)
+        self.assertEqual(sum(1 for d in adm if d.label == "item_card"), 5)
+        self.assertEqual(sum(1 for d in adm if d.label == "item_thumb"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

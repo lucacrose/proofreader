@@ -448,33 +448,44 @@ def _augment_ocr_crop(
     if source == "synth" and bg_patches and rng.random() < 0.48:
         out = _composite_textured_bg(out, bg_patches, rng)
     h, w = out.shape[:2]
-    if rng.random() < 0.40 and w > 14 and h > 12:
-        dx1 = rng.randint(0, min(2, max(0, w // 14)))
-        dx2 = rng.randint(0, min(2, max(0, w // 14)))
+    if rng.random() < 0.30 and w > 38 and h > 14:
+        dx1 = rng.randint(0, min(2, max(0, w // 16)))
+        dx2 = rng.randint(0, min(2, max(0, w // 16)))
         dy1 = rng.randint(0, min(2, max(0, h // 10)))
         dy2 = rng.randint(0, min(2, max(0, h // 10)))
-        if (w - dx1 - dx2) >= 8 and (h - dy1 - dy2) >= 8:
+        if (w - dx1 - dx2) >= 12 and (h - dy1 - dy2) >= 10:
             out = out[dy1 : h - dy2, dx1 : w - dx2]
 
-    if rng.random() < 0.25:
-        scale = rng.uniform(0.58, 0.92)
+    if rng.random() < 0.28:
+        scale = rng.uniform(0.48, 0.90)
         nh, nw = max(8, int(round(out.shape[0] * scale))), max(8, int(round(out.shape[1] * scale)))
         small = cv2.resize(out, (nw, nh), interpolation=cv2.INTER_AREA)
         out = cv2.resize(small, (out.shape[1], out.shape[0]), interpolation=cv2.INTER_LINEAR)
 
+    if rng.random() < 0.20:
+        sigma = rng.uniform(0.4, 0.95)
+        out = cv2.GaussianBlur(out, (3, 3), sigmaX=sigma, sigmaY=sigma)
+
     if rng.random() < 0.60:
-        alpha = rng.uniform(0.60, 1.30)
+        alpha = rng.uniform(0.55, 1.30)
         beta = rng.uniform(-28.0, 28.0)
         arr = out.astype(np.float32) * alpha + beta
-        if rng.random() < 0.35:
+        if rng.random() < 0.40:
             tint = np.array(
-                [rng.uniform(0.88, 1.12), rng.uniform(0.88, 1.12), rng.uniform(0.88, 1.12)],
+                [rng.uniform(0.84, 1.16), rng.uniform(0.84, 1.16), rng.uniform(0.84, 1.16)],
                 dtype=np.float32,
             )
             arr = arr * tint
         out = np.clip(arr, 0, 255).astype(np.uint8)
 
-    if rng.random() < 0.60:
+    if rng.random() < 0.28:
+        q = rng.randint(42, 88)
+        ok, enc = cv2.imencode(".webp", out, [int(cv2.IMWRITE_WEBP_QUALITY), q])
+        if ok:
+            dec = cv2.imdecode(enc, cv2.IMREAD_COLOR)
+            if dec is not None:
+                out = dec
+    elif rng.random() < 0.55:
         q = rng.randint(38, 92)
         ok, enc = cv2.imencode(".jpg", out, [int(cv2.IMWRITE_JPEG_QUALITY), q])
         if ok:

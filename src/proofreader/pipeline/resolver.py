@@ -189,9 +189,11 @@ class SpatialResolver:
 
     @staticmethod
     def _admit_intra_panel(
-        detections: list[Detection], anchor_conf: float
+        detections: list[Detection],
+        anchor_conf: float,
+        intra_conf: float = 0.12,
     ) -> list[Detection]:
-        """Keep all >= anchor_conf anchors plus [0.12, anchor_conf) detections strictly within panel bounds."""
+        """Keep >= anchor_conf anchors, [intra_conf, anchor_conf) panel boxes, and strict B4 grid slots."""
         anchors = [d for d in detections if d.confidence >= anchor_conf]
         low_cands = [d for d in detections if d.confidence < anchor_conf]
         if not low_cands:
@@ -220,6 +222,9 @@ class SpatialResolver:
 
         admitted = list(anchors)
         all_card_parents = list(anchor_cards)
+        grid_children = [
+            d for d in detections if d.label in ("item_thumb", "item_name") and d.confidence >= 0.03
+        ]
         # First admit intra-panel low-conf item_cards & robux_lines so child matching can pair them too
         for d in sorted(low_cands, key=lambda x: x.confidence, reverse=True):
             cx = 0.5 * (d.bbox_xyxy[0] + d.bbox_xyxy[2])
@@ -227,16 +232,37 @@ class SpatialResolver:
             bw = max(1, d.bbox_xyxy[2] - d.bbox_xyxy[0])
             bh = max(1, d.bbox_xyxy[3] - d.bbox_xyxy[1])
             if d.label == "item_card" and anchor_cards:
-                if (
-                    env_x1 <= cx <= env_x2
-                    and env_y1 <= cy <= env_y2
-                    and 0.45 * med_cw <= bw <= 1.75 * med_cw
-                    and 0.45 * med_ch <= bh <= 1.75 * med_ch
-                    and not any(compute_iou(d.bbox_xyxy, ac.bbox_xyxy) > 0.35 for ac in all_card_parents)
+                if d.confidence >= intra_conf:
+                    if (
+                        env_x1 <= cx <= env_x2
+                        and env_y1 <= cy <= env_y2
+                        and 0.45 * med_cw <= bw <= 1.75 * med_cw
+                        and 0.45 * med_ch <= bh <= 1.75 * med_ch
+                        and not any(compute_iou(d.bbox_xyxy, ac.bbox_xyxy) > 0.35 for ac in all_card_parents)
+                    ):
+                        admitted.append(d)
+                        all_card_parents.append(d)
+                elif (
+                    d.confidence >= 0.04
+                    and len(anchor_cards) >= 2
+                    and 0.75 * med_cw <= bw <= 1.25 * med_cw
+                    and not any(compute_iou(d.bbox_xyxy, ac.bbox_xyxy) > 0.30 for ac in all_card_parents)
                 ):
-                    admitted.append(d)
-                    all_card_parents.append(d)
-            elif d.label == "robux_line":
+                    row = [
+                        a for a in anchor_cards if abs(d.bbox_xyxy[1] - a.bbox_xyxy[1]) <= 0.30 * med_ch
+                    ]
+                    if len(row) >= 2:
+                        row_cxs = sorted(0.5 * (a.bbox_xyxy[0] + a.bbox_xyxy[2]) for a in row)
+                        in_gap = row_cxs[0] < cx < row_cxs[-1]
+                        has_child = any(
+                            compute_ioa(ch.bbox_xyxy, d.bbox_xyxy) > 0.50 for ch in grid_children
+                        )
+                        if in_gap or (
+                            has_child and min(abs(cx - rcx) for rcx in row_cxs) <= 1.45 * med_cw
+                        ):
+                            admitted.append(d)
+                            all_card_parents.append(d)
+            elif d.label == "robux_line" and d.confidence >= intra_conf:
                 if (
                     px1 - 0.3 * med_cw <= cx <= max(float(px2), px1 + 4.5 * med_cw)
                     and py1 <= cy <= env_y2 + 0.5 * med_ch
@@ -248,9 +274,16 @@ class SpatialResolver:
         # Then admit low-conf child boxes cleanly inside parent cards / robux lines
         for d in low_cands:
             if d.label in ("item_thumb", "item_name"):
-                if any(compute_ioa(d.bbox_xyxy, c.bbox_xyxy) > 0.45 for c in all_card_parents):
-                    admitted.append(d)
-            elif d.label == "robux_value":
+                if d.confidence >= intra_conf:
+                    if any(compute_ioa(d.bbox_xyxy, c.bbox_xyxy) > 0.45 for c in all_card_parents):
+                        admitted.append(d)
+                else:
+                    if any(
+                        c.confidence < intra_conf and compute_ioa(d.bbox_xyxy, c.bbox_xyxy) > 0.45
+                        for c in all_card_parents
+                    ):
+                        admitted.append(d)
+            elif d.label == "robux_value" and d.confidence >= intra_conf:
                 if any(compute_ioa(d.bbox_xyxy, ln.bbox_xyxy) > 0.45 for ln in anchor_lines):
                     admitted.append(d)
         return admitted
@@ -355,8 +388,15 @@ class SpatialResolver:
             (d for d in detections if d.label == "item_name"),
             iou_threshold=self.nms_iou,
         )
-        incoming_headers = [d for d in detections if d.label == "incoming_header"]
-        outgoing_headers = [d for d in detections if d.label == "outgoing_header"]
+        # Cross-class header suppression: keep only higher-confidence header when labels overlap
+        raw_headers = sorted(
+            (d for d in detections if d.label in ("incoming_header", "outgoing_header")),
+            key=lambda d: d.confidence,
+            reverse=True,
+        )
+        kept_headers = _deduplicate_by_iou(raw_headers, iou_threshold=0.35)
+        incoming_headers = [d for d in kept_headers if d.label == "incoming_header"]
+        outgoing_headers = [d for d in kept_headers if d.label == "outgoing_header"]
 
         card_heights = [max(1, c.bbox_xyxy[3] - c.bbox_xyxy[1]) for c in unique_cards]
         median_card_height = float(statistics.median(card_heights)) if card_heights else 0.0
@@ -375,6 +415,31 @@ class SpatialResolver:
         thumb_assign = _assign_children_1to1(unique_cards, thumbs, min_ioa=self.child_min_ioa)
         name_assign = _assign_children_1to1(unique_cards, names, min_ioa=self.child_min_ioa)
         robux_val_assign = _assign_children_1to1(robux_lines, robux_values, min_ioa=self.child_min_ioa)
+
+        # Recover confident orphan item_name boxes whose parent item_card was missed (e.g. tooltip occlusion)
+        if self.recover_missing_rois:
+            claimed_names = {id(v) for v in name_assign.values()}
+            for nm in names:
+                if id(nm) in claimed_names or nm.confidence < 0.45:
+                    continue
+                if any(compute_ioa(nm.bbox_xyxy, c.bbox_xyxy) > 0.30 for c in unique_cards):
+                    continue
+                if any(compute_ioa(nm.bbox_xyxy, ln.bbox_xyxy) > 0.30 for ln in robux_lines):
+                    continue
+                nx1, ny1, nx2, ny2 = nm.bbox_xyxy
+                pad_x = max(2, int(round(0.05 * max(1, nx2 - nx1))))
+                pad_y = max(2, int(round(0.15 * max(1, ny2 - ny1))))
+                syn_card = self._clip_det(
+                    0,
+                    "item_card",
+                    (nx1 - pad_x, ny1 - pad_y, nx2 + pad_x, ny2 + pad_y),
+                    image_size,
+                    nm.confidence,
+                )
+                if syn_card is not None:
+                    new_idx = len(unique_cards)
+                    unique_cards.append(syn_card)
+                    name_assign[new_idx] = nm
 
         thumb_rel = self._DEFAULT_THUMB_REL
         name_rel = self._DEFAULT_NAME_REL

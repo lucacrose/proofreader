@@ -13,7 +13,13 @@ import cv2
 import numpy as np
 
 from .assets import AssetManager
-from .config import CANDIDATE_POOL_K, DEFAULT_CONF_THRESHOLD, DEFAULT_TOP_K, INTRA_PANEL_CONF_THRESHOLD
+from .config import (
+    CANDIDATE_POOL_K,
+    DEFAULT_CONF_THRESHOLD,
+    DEFAULT_TOP_K,
+    GRID_PRIOR_CONF_THRESHOLD,
+    INTRA_PANEL_CONF_THRESHOLD,
+)
 from .pipeline.detector import ONNXDetector, _letterbox
 from .pipeline.embedder import VisualEmbedder
 from .pipeline.fusion import FusionConfig, MultimodalFusion, VisualMatchResult
@@ -292,8 +298,13 @@ class TradeEngine:
         return crop if crop.size > 0 else None
 
     @staticmethod
-    def _crop_robux_value(image: np.ndarray, rbox: ResolvedRobuxBox) -> Optional[np.ndarray]:
-        """Extract Robux value crop with context padding that preserves rightmost/leftmost digits."""
+    def _crop_robux_value(
+        image: np.ndarray,
+        rbox: ResolvedRobuxBox,
+        pad_mode: str = "default",
+        sharpen: bool = False,
+    ) -> Optional[np.ndarray]:
+        """Extract Robux value crop with mode-specific padding and optional 2-scale sharpen."""
         if rbox.value is None:
             return None
         h, w = image.shape[:2]
@@ -301,17 +312,84 @@ class TradeEngine:
         lx1, ly1, lx2, ly2 = rbox.line.bbox_xyxy
         bw = max(1, vx2 - vx1)
         bh = max(1, vy2 - vy1)
-        px_left = max(3, int(round(0.06 * bw)))
-        px_right = max(3, int(round(0.08 * bw)))
-        py = max(2, int(round(0.08 * bh)))
-        x1 = max(0, max(min(vx1, lx1), vx1 - px_left))
-        y1 = max(0, max(min(vy1, ly1), vy1 - py))
-        x2 = min(w, max(vx2, min(lx2, vx2 + px_right)))
-        y2 = min(h, max(vy2, min(ly2, vy2 + py)))
+        if pad_mode == "wide":
+            px_left = max(3, int(round(0.08 * bw)))
+            px_right = max(5, int(round(0.14 * bw)))
+            py = max(4, int(round(0.18 * bh)))
+            x1 = max(0, max(min(vx1, lx1), vx1 - px_left))
+            y1 = max(0, vy1 - py)
+            x2 = min(w, vx2 + px_right)
+            y2 = min(h, vy2 + py)
+        elif pad_mode == "tight":
+            px_right = max(3, int(round(0.08 * bw)))
+            py = max(2, int(round(0.08 * bh)))
+            x1 = max(0, vx1)
+            y1 = max(0, max(min(vy1, ly1), vy1 - py))
+            x2 = min(w, max(vx2, min(lx2, vx2 + px_right)))
+            y2 = min(h, max(vy2, min(ly2, vy2 + py)))
+        elif pad_mode == "trim_left":
+            trim = min(max(1, bw // 10), max(1, int(round(0.16 * bh))))
+            px_right = max(3, int(round(0.08 * bw)))
+            py = max(2, int(round(0.08 * bh)))
+            x1 = min(vx2 - 1, max(0, vx1 + trim))
+            y1 = max(0, max(min(vy1, ly1), vy1 - py))
+            x2 = min(w, max(vx2, min(lx2, vx2 + px_right)))
+            y2 = min(h, max(vy2, min(ly2, vy2 + py)))
+        else:
+            px_left = max(3, int(round(0.06 * bw)))
+            px_right = max(3, int(round(0.08 * bw)))
+            py = max(2, int(round(0.08 * bh)))
+            x1 = max(0, max(min(vx1, lx1), vx1 - px_left))
+            y1 = max(0, max(min(vy1, ly1), vy1 - py))
+            x2 = min(w, max(vx2, min(lx2, vx2 + px_right)))
+            y2 = min(h, max(vy2, min(ly2, vy2 + py)))
         if x2 <= x1 or y2 <= y1:
             return None
         crop = image[y1:y2, x1:x2]
-        return crop if crop.size > 0 else None
+        if crop.size == 0:
+            return None
+        if sharpen:
+            if pad_mode == "wide" and crop.shape[0] < 32:
+                crop = cv2.resize(crop, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+            blurred = cv2.GaussianBlur(crop, (0, 0), 1.0)
+            crop = cv2.addWeighted(crop, 1.45, blurred, -0.45, 0)
+        return crop
+
+    @staticmethod
+    def _needs_robux_tta(res: OCRTextResult) -> bool:
+        if not res.text.strip():
+            return True
+        if res.confidence < 0.90:
+            return True
+        return bool(res.char_confidences and min(res.char_confidences) < 0.80)
+
+    @staticmethod
+    def _select_best_robux_ocr(
+        orig: OCRTextResult,
+        tta_candidates: list[tuple[str, OCRTextResult]],
+    ) -> OCRTextResult:
+        """Select highest-confidence valid Robux OCR result across gated TTA views."""
+        orig_digits = "".join(ch for ch in orig.text if ch.isdigit())
+        best = orig
+        best_has_digit = bool(orig_digits)
+        for mode, cand in tta_candidates:
+            cand_digits = "".join(ch for ch in cand.text if ch.isdigit())
+            if not cand_digits:
+                continue
+            if not best_has_digit:
+                best = cand
+                best_has_digit = True
+                continue
+            if mode == "trim_left" and len(cand_digits) < len(orig_digits) and orig_digits.endswith(cand_digits):
+                # Only drop a leading char via trim_left when it looks like a low-conf coin bleed.
+                lead_conf = orig.char_confidences[0] if orig.char_confidences else 1.0
+                if len(cand_digits) < 2 or not (orig_digits[0] in ("8", "9") or lead_conf < 0.72):
+                    continue
+                if cand.confidence >= best.confidence + 0.04:
+                    best = cand
+            elif cand.confidence > best.confidence:
+                best = cand
+        return best
 
     def _make_robux(
         self, side_name: str, rbox: Optional[ResolvedRobuxBox], ocr_robux_map: dict[str, OCRTextResult]
@@ -358,7 +436,9 @@ class TradeEngine:
         filtered_detections: list[list[Detection]] = []
         for img_np, dets in zip(images_np, batch_detections):
             img_h, img_w = img_np.shape[:2]
-            admitted_dets = self.resolver._admit_intra_panel(dets, anchor_conf=conf_threshold)
+            admitted_dets = self.resolver._admit_intra_panel(
+                dets, anchor_conf=conf_threshold, intra_conf=INTRA_PANEL_CONF_THRESHOLD
+            )
             filtered_detections.append(admitted_dets)
             layout = self.resolver.resolve(admitted_dets, image_size=(img_w, img_h))
             layouts.append(layout)
@@ -416,6 +496,7 @@ class TradeEngine:
 
         all_robux_crops: list[np.ndarray] = []
         all_robux_keys: list[tuple[int, str]] = []
+        all_robux_rboxes: list[ResolvedRobuxBox] = []
         for img_idx, (img_np, layout) in enumerate(zip(images_np, layouts)):
             for side_name, rbox in (
                 ("outgoing", layout.outgoing_robux),
@@ -426,6 +507,7 @@ class TradeEngine:
                     if crop is not None:
                         all_robux_crops.append(crop)
                         all_robux_keys.append((img_idx, side_name))
+                        all_robux_rboxes.append(rbox)
 
         ocr_items_by_img: list[dict[tuple[str, int], OCRTextResult]] = [{} for _ in range(n)]
         ocr_robux_by_img: list[dict[str, OCRTextResult]] = [{} for _ in range(n)]
@@ -433,8 +515,38 @@ class TradeEngine:
             item_res, robux_res = self.ocr.recognize_batch(all_name_crops, all_robux_crops)
             for (img_idx, side_name, card_idx), res in zip(all_name_keys, item_res):
                 ocr_items_by_img[img_idx][(side_name, card_idx)] = res
-            for (img_idx, side_name), res in zip(all_robux_keys, robux_res):
+
+            tta_crops: list[np.ndarray] = []
+            tta_meta: list[tuple[tuple[int, str], str]] = []
+            for (img_idx, side_name), rbox, res in zip(all_robux_keys, all_robux_rboxes, robux_res):
                 ocr_robux_by_img[img_idx][side_name] = res
+                if not self._needs_robux_tta(res):
+                    continue
+                img_np = images_np[img_idx]
+                wide_crop = self._crop_robux_value(img_np, rbox, pad_mode="wide", sharpen=True)
+                if wide_crop is not None:
+                    tta_crops.append(wide_crop)
+                    tta_meta.append(((img_idx, side_name), "wide"))
+                tight_crop = self._crop_robux_value(img_np, rbox, pad_mode="tight", sharpen=True)
+                if tight_crop is not None:
+                    tta_crops.append(tight_crop)
+                    tta_meta.append(((img_idx, side_name), "tight"))
+                digits_only = "".join(ch for ch in res.text if ch.isdigit())
+                if len(digits_only) >= 3 and len(res.char_confidences) >= 2 and res.char_confidences[0] < 0.80:
+                    trim_crop = self._crop_robux_value(img_np, rbox, pad_mode="trim_left", sharpen=True)
+                    if trim_crop is not None:
+                        tta_crops.append(trim_crop)
+                        tta_meta.append(((img_idx, side_name), "trim_left"))
+
+            if tta_crops:
+                _, tta_res = self.ocr.recognize_batch([], tta_crops)
+                grouped_tta: dict[tuple[int, str], list[tuple[str, OCRTextResult]]] = {}
+                for (key, mode), cand in zip(tta_meta, tta_res):
+                    grouped_tta.setdefault(key, []).append((mode, cand))
+                for key, cands in grouped_tta.items():
+                    img_idx, side_name = key
+                    orig_res = ocr_robux_by_img[img_idx][side_name]
+                    ocr_robux_by_img[img_idx][side_name] = self._select_best_robux_ocr(orig_res, cands)
         ocr_ms = ((time.perf_counter() - t0) * 1000.0) / n
 
         # Stage 4: Multimodal fusion & schema assembly
@@ -520,7 +632,7 @@ class TradeEngine:
         image_np = load_image(image)
         preprocess_ms = (time.perf_counter() - t0) * 1000.0
 
-        detect_conf = min(conf_threshold, INTRA_PANEL_CONF_THRESHOLD)
+        detect_conf = min(conf_threshold, INTRA_PANEL_CONF_THRESHOLD, GRID_PRIOR_CONF_THRESHOLD)
         t0 = time.perf_counter()
         detections = self.detector.detect(image_np, conf_threshold=detect_conf)
         detect_ms = (time.perf_counter() - t0) * 1000.0
@@ -545,7 +657,7 @@ class TradeEngine:
             return []
         k = self.default_top_k if top_k is None else top_k
         n = len(images)
-        detect_conf = min(conf_threshold, INTRA_PANEL_CONF_THRESHOLD)
+        detect_conf = min(conf_threshold, INTRA_PANEL_CONF_THRESHOLD, GRID_PRIOR_CONF_THRESHOLD)
 
         t_start = time.perf_counter()
         use_fused_parallel = (

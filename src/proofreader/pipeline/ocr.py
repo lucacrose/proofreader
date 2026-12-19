@@ -122,20 +122,22 @@ def _load_vocab(vocab_path: Path, vocab_dim: Optional[int] = None) -> list[str]:
 
 
 def _split_multiline_crop(crop_bgr: np.ndarray) -> list[np.ndarray]:
-    """Split wrapped multi-line item_name crops into single-line strips using horizontal gradients."""
+    """Split wrapped multi-line item_name crops into single-line strips using color gradients."""
     h, w = crop_bgr.shape[:2]
-    if h < 24 or w < 8:
+    if h < 22 or w < 8:
         return [crop_bgr]
 
-    gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
-    dx = np.abs(np.diff(gray, axis=1))
-    row_edge = np.percentile(dx, 95, axis=1)
+    # Max gradient across BGR channels preserves chromatic text on colored backgrounds (e.g. green-on-salmon)
+    dx = np.max(np.abs(np.diff(crop_bgr.astype(np.float32), axis=1)), axis=2)
+    row_edge = np.percentile(dx, 86, axis=1)
     baseline = float(np.percentile(row_edge, 20))
     peak = float(np.max(row_edge))
     if peak - baseline < 6.0:
         return [crop_bgr]
 
-    thresh = baseline + 0.30 * (peak - baseline)
+    # Use 82nd percentile reference so one high-contrast price line doesn't drown softer item name rows
+    ref_peak = max(baseline + 6.0, float(np.percentile(row_edge, 82)))
+    thresh = baseline + 0.28 * (ref_peak - baseline)
     active = row_edge > thresh
 
     runs: list[tuple[int, int]] = []
@@ -158,6 +160,48 @@ def _split_multiline_crop(crop_bgr: np.ndarray) -> list[np.ndarray]:
             merged[-1] = (merged[-1][0], e)
         else:
             merged.append((s, e))
+
+    if len(merged) > 2:
+        med_h = float(np.median([e - s for s, e in merged]))
+        min_keep = max(6, int(round(0.45 * med_h)))
+        filtered = [(s, e) for s, e in merged if (e - s) >= min_keep]
+        if filtered:
+            merged = filtered[:3]
+
+    # Quiet-half rescue: when one bright price row or badge dominates peak and hides a softer text row
+    if len(merged) == 1 and h >= 26 and (w / float(max(1, h))) <= 6.5:
+        s0, e0 = merged[0]
+        if s0 >= max(10, int(round(0.38 * h))):
+            top_slice = row_edge[: s0 - 1]
+            if len(top_slice) >= 6 and (float(np.max(top_slice)) - baseline) >= 5.0:
+                return [
+                    crop_bgr[: min(h, s0 + 1), :],
+                    crop_bgr[max(0, s0 - 1) : min(h, e0 + 2), :],
+                ]
+        elif (h - e0) >= max(10, int(round(0.38 * h))):
+            bot_slice = row_edge[e0 + 1 :]
+            if len(bot_slice) >= 6 and (float(np.max(bot_slice)) - baseline) >= 5.0:
+                return [
+                    crop_bgr[max(0, s0 - 2) : min(h, e0 + 1), :],
+                    crop_bgr[max(0, e0 - 1) :, :],
+                ]
+
+    # Deep-valley split only for tightly stacked two-line runs (not single large-font glyphs)
+    if len(merged) == 1 and (merged[0][1] - merged[0][0]) >= 22 and (w / float(max(1, h))) <= 6.0:
+        s, e = merged[0]
+        run_h = e - s
+        mid_lo = s + int(round(0.34 * run_h))
+        mid_hi = max(mid_lo + 1, s + int(round(0.66 * run_h)))
+        y_val = mid_lo + int(np.argmin(row_edge[mid_lo:mid_hi]))
+        if (y_val - s) >= 8 and (e - y_val) >= 8:
+            top_pk = float(np.max(row_edge[s:y_val])) - baseline
+            bot_pk = float(np.max(row_edge[y_val + 1 : e])) - baseline
+            val_above = float(row_edge[y_val]) - baseline
+            if min(top_pk, bot_pk) >= 8.0 and val_above <= 0.42 * min(top_pk, bot_pk):
+                return [
+                    crop_bgr[max(0, s - 2) : min(h, y_val + 2), :],
+                    crop_bgr[max(0, y_val - 1) : min(h, e + 2), :],
+                ]
 
     if len(merged) <= 1:
         return [crop_bgr]
@@ -492,10 +536,12 @@ class ONNXTextRecognizer:
         *,
         trie: Optional[_CatalogTrie] = None,
         beam_width: int = 10,
-    ) -> list[tuple[float, str, list[float]]]:
+        init_beams: Optional[dict[tuple[str, int, int], tuple[float, float, float, list[float]]]] = None,
+        return_beams: bool = False,
+    ):
         t_len, vocab_dim = raw_probs.shape
         if t_len == 0:
-            return []
+            return ([], {}) if return_beams else []
         log_probs = np.log(np.maximum(raw_probs, 1e-12))
         probs_rows: list[list[float]] = raw_probs.tolist()
         lp_rows: list[list[float]] = log_probs.tolist()
@@ -589,21 +635,39 @@ class ONNXTextRecognizer:
             return out_u
 
         # Catalog Trie constrained beam search: key (text, node, dot_count) -> (p_b, p_nb, p_tot, confs)
-        if not any(nb >= 5e-3 for nb in frame_best_nb):
-            return []
+        max_frame_nb = max(frame_best_nb) if frame_best_nb else 0.0
+        if init_beams is None and max_frame_nb < 0.12:
+            return ([], {}) if return_beams else []
 
-        beams_t: dict[tuple[str, int, int], tuple[float, float, float, list[float]]] = {
-            ("", 0, 0): (0.0, neg_inf, 0.0, [])
-        }
+        beams_t: dict[tuple[str, int, int], tuple[float, float, float, list[float]]] = (
+            dict(init_beams)
+            if init_beams
+            else {("", 0, 0): (0.0, neg_inf, 0.0, [])}
+        )
         space_tids = [tid for tid in trie.char_to_tids.get(" ", ()) if tid < vocab_dim]
         max_branch = beam_width
         next_transitions = trie.next_transitions
+        vocab_lower = [vocab[i].lower() if i < vocab_len and vocab[i] else "" for i in range(vocab_dim)]
+        k_top = min(10, max(0, vocab_dim - 1))
+        if k_top > 0:
+            raw_slice = raw_probs[:, 1:vocab_dim]
+            if (vocab_dim - 1) > k_top:
+                part_idx = np.argpartition(-raw_slice, k_top, axis=1)[:, :k_top]
+                part_vals = np.take_along_axis(raw_slice, part_idx, axis=1)
+                sort_ord = np.argsort(-part_vals, axis=1)
+                top_rel_mat: list[list[int]] = (np.take_along_axis(part_idx, sort_ord, axis=1) + 1).tolist()
+            else:
+                top_rel_mat = (np.argsort(-raw_slice, axis=1) + 1).tolist()
+        else:
+            top_rel_mat = [[] for _ in range(t_len)]
+        trie_children = trie.children
+        trie_depths = trie.depths
         pending_blank = 0.0
         for t in range(t_len):
             best_nb_prob = frame_best_nb[t]
             row_lp = lp_rows[t]
             log_blank = row_lp[0]
-            if best_nb_prob < 5e-3:
+            if best_nb_prob < 1e-2:
                 pending_blank += log_blank
                 continue
 
@@ -615,7 +679,16 @@ class ONNXTextRecognizer:
                 pending_blank = 0.0
 
             row_p = probs_rows[t]
-            cand_thresh = max(5e-3, 0.02 * best_nb_prob)
+            cand_thresh = max(1e-2, 0.03 * best_nb_prob)
+            active_tokens: list[tuple[str, int, float, float]] = []
+            for tid in top_rel_mat[t]:
+                tp = row_p[tid]
+                if tp < cand_thresh:
+                    break
+                ch_l = vocab_lower[tid]
+                if ch_l:
+                    active_tokens.append((ch_l, tid, row_lp[tid], tp))
+
             next_t: dict[tuple[str, int, int], tuple[float, float, float, list[float]]] = {}
 
             for b_key, (p_b, p_nb, p_tot, confs) in beams_t.items():
@@ -635,26 +708,29 @@ class ONNXTextRecognizer:
                         if row_p[stid] >= cand_thresh:
                             _upd_beam(next_t, b_key, neg_inf, p_tot + row_lp[stid], confs)
 
-                transitions = next_transitions(node, dots)
-                if not transitions:
+                node_ch = trie_children[node]
+                allow_dot = trie_depths[node] >= 4 and dots < 3
+                valid_tr: list[tuple[int, int, int, float, float]] = []
+                if dots == 0 and node_ch:
+                    for ch_l, tid, tok_lp, tok_p in active_tokens:
+                        nxt_node = node_ch.get(ch_l)
+                        if nxt_node is not None:
+                            valid_tr.append((tid, nxt_node, 0, tok_lp, tok_p))
+                            if len(valid_tr) >= max_branch:
+                                break
+                if allow_dot and len(valid_tr) < max_branch:
+                    for ch_l, tid, tok_lp, tok_p in active_tokens:
+                        if ch_l == ".":
+                            valid_tr.append((tid, node, dots + 1, tok_lp, tok_p))
+                            if len(valid_tr) >= max_branch:
+                                break
+
+                if not valid_tr:
                     continue
-                valid = [
-                    tr for tr in transitions if tr[0] < vocab_dim and row_p[tr[0]] >= cand_thresh
-                ]
-                if not valid and row_p[0] < 0.88:
-                    ranked_tr = [(row_p[tr[0]], tr) for tr in transitions if tr[0] < vocab_dim]
-                    ranked_tr.sort(reverse=True)
-                    valid = [tr for _, tr in ranked_tr[:3]]
-                elif len(valid) > max_branch:
-                    ranked_v = [(row_p[tr[0]], tr) for tr in valid]
-                    ranked_v.sort(reverse=True)
-                    valid = [tr for _, tr in ranked_v[:max_branch]]
 
                 last_ch = text[-1] if text else ""
-                for tid, nxt_node, nxt_dots in valid:
+                for tid, nxt_node, nxt_dots, tok_lp, tok_p in valid_tr:
                     ch = vocab[tid]
-                    tok_lp = row_lp[tid]
-                    tok_p = row_p[tid]
                     if text and ch == last_ch:
                         new_confs = list(confs)
                         if new_confs and tok_p > new_confs[-1]:
@@ -697,7 +773,189 @@ class ONNXTextRecognizer:
             if prev is None or sc > prev[0]:
                 best_by_lower[key_l] = (sc, cleaned, confs)
         out_t = sorted(best_by_lower.values(), key=lambda x: x[0], reverse=True)
+        if return_beams:
+            return out_t, beams_t
         return out_t
+
+    @staticmethod
+    def _to_probs(timestep_scores: np.ndarray) -> np.ndarray:
+        row_sum = float(np.sum(timestep_scores[0])) if len(timestep_scores) > 0 else 1.0
+        if abs(row_sum - 1.0) > 0.05 or np.min(timestep_scores) < 0.0:
+            return _softmax(timestep_scores)
+        return timestep_scores
+
+    def _greedy_text_with_logprob(self, raw_probs: np.ndarray) -> tuple[str, list[float], float]:
+        pred_ids = np.argmax(raw_probs, axis=-1)
+        prev = 0
+        g_chars: list[str] = []
+        g_confs: list[float] = []
+        g_log_prob = 0.0
+        for t, tid_raw in enumerate(pred_ids):
+            tid = int(tid_raw)
+            g_log_prob += math.log(max(float(raw_probs[t, tid]), 1e-12))
+            if tid != 0 and tid != prev and tid < len(self.vocab):
+                g_chars.append(self.vocab[tid])
+                g_confs.append(float(raw_probs[t, tid]))
+            prev = tid
+        return "".join(g_chars).strip(), g_confs, g_log_prob
+
+    def _decode_multiline_joint(self, scores_list: list[np.ndarray]) -> OCRTextResult:
+        """Jointly decode wrapped 2-line crops by carrying Line 1's live CatalogTrie states into Line 2."""
+        trie = getattr(self, "_trie", None)
+        if len(scores_list) != 2 or not getattr(self, "use_beam_search", False) or trie is None:
+            line_res = [self._decode_ctc(s, masked_robux=False) for s in scores_list]
+            return self._combine_line_results(line_res)
+
+        probs1 = self._to_probs(scores_list[0])
+        probs2 = self._to_probs(scores_list[1])
+        g1_txt, g1_confs, g1_lp = self._greedy_text_with_logprob(probs1)
+        g2_txt, g2_confs, g2_lp = self._greedy_text_with_logprob(probs2)
+        g_joined = " ".join(p for p in (g1_txt, g2_txt) if p).strip()
+        g_all_confs = g1_confs + g2_confs
+        g_geom = self._geom_confidence(g_all_confs)
+        min_g_conf = min(g_all_confs) if g_all_confs else 0.0
+        if g_joined and g_joined.lower() in trie.exact_lower and min_g_conf >= 0.85:
+            return OCRTextResult(
+                text=g_joined,
+                confidence=g_geom,
+                char_confidences=g_all_confs,
+                hypotheses=[(g_joined, 1.0)],
+            )
+
+        _, beams1 = self._beam_search_text(
+            probs1, trie=trie, beam_width=6, return_beams=True
+        )
+        neg_inf = -1e25
+        line2_seed: dict[tuple[str, int, int], tuple[float, float, float, list[float]]] = {}
+        top_b1 = max((v[2] for v in beams1.values()), default=0.0)
+        for (t1, node1, dots1), (_, _, pt1, confs1) in beams1.items():
+            clean1 = t1.strip()
+            if dots1 != 0 or not clean1:
+                continue
+            rel1 = pt1 - top_b1
+            sp_node = trie.children[node1].get(" ") if node1 < len(trie.children) else None
+            if sp_node is not None:
+                k_sp = (t1 + " ", sp_node, 0)
+                prev_sp = line2_seed.get(k_sp)
+                if prev_sp is None or rel1 > prev_sp[2]:
+                    line2_seed[k_sp] = (rel1, neg_inf, rel1, list(confs1))
+            if clean1[-1] in "-/:(" and node1 > 0:
+                k_hyph = (t1, node1, 0)
+                prev_h = line2_seed.get(k_hyph)
+                if prev_h is None or rel1 - 0.1 > prev_h[2]:
+                    line2_seed[k_hyph] = (rel1 - 0.1, neg_inf, rel1 - 0.1, list(confs1))
+
+        # Root fallback lets Line 2 decode independently if Line 1 is completely occluded/noisy
+        fallback_pen = -3.5 if line2_seed else 0.0
+        line2_seed[("", 0, 0)] = (fallback_pen, neg_inf, fallback_pen, [])
+
+        joint_cands = self._beam_search_text(
+            probs2, trie=trie, beam_width=6, init_beams=line2_seed
+        )
+        # Check if strip 2 is a duplicate Robux price line below a catalog item name on strip 1
+        g2_digits = sum(1 for ch in g2_txt if ch.isdigit())
+        line2_looks_price = bool(
+            g2_txt and (g2_digits >= 2 or (g2_digits >= 1 and "," in g2_txt))
+            and not (joint_cands and joint_cands[0][1].lower() in trie.exact_lower)
+        )
+        if line2_looks_price:
+            term1 = [
+                (pt1, t1.strip(), confs1)
+                for (t1, node1, dots1), (_, _, pt1, confs1) in beams1.items()
+                if dots1 == 0 and t1.strip() and trie.terminal[node1]
+            ]
+            if g1_txt and g1_txt.lower() in trie.exact_lower:
+                term1.append((g1_lp + 0.5, g1_txt, g1_confs))
+            if term1:
+                term1.sort(key=lambda x: x[0], reverse=True)
+                _, win1_txt, win1_confs = term1[0]
+                return OCRTextResult(
+                    text=win1_txt,
+                    confidence=self._geom_confidence(win1_confs),
+                    char_confidences=win1_confs,
+                    hypotheses=[(win1_txt, 1.0)],
+                )
+
+        if g_joined:
+            best_txt = g_joined
+            best_confs = g_all_confs
+            joint_top_sc = (top_b1 + joint_cands[0][0]) if joint_cands else -1e25
+            g_total_lp = g1_lp + g2_lp
+            if joint_cands:
+                _, trie_txt, trie_confs = joint_cands[0]
+                if (
+                    joint_top_sc >= g_total_lp - 0.8
+                    and len(trie_txt) >= max(3, int(0.85 * len(g_joined)))
+                    and not (g_joined.endswith(".") and not trie_txt.endswith("."))
+                ):
+                    best_txt = trie_txt
+                    best_confs = trie_confs
+            hyps: list[tuple[str, float]] = [(best_txt, 1.0)]
+            seen_l = {best_txt.lower()}
+            top_ref = max(g_total_lp, joint_top_sc)
+            cand_pool = (
+                [(-0.05, g_joined, g_all_confs)] if g_joined.lower() not in seen_l else []
+            ) + [(top_b1 + sc, txt, cf) for sc, txt, cf in joint_cands[:3]]
+            for sc, txt, _ in cand_pool:
+                k = txt.lower()
+                if k in seen_l or len(txt) < 3:
+                    continue
+                rel = 0.95 if sc == -0.05 else float(math.exp(max(-12.0, min(0.0, sc - top_ref))))
+                if rel >= 0.25:
+                    seen_l.add(k)
+                    hyps.append((txt, rel))
+                if len(hyps) >= 3:
+                    break
+            return OCRTextResult(
+                text=best_txt,
+                confidence=self._geom_confidence(best_confs),
+                char_confidences=best_confs,
+                hypotheses=hyps,
+            )
+        if joint_cands:
+            top_sc, best_txt, best_confs = joint_cands[0]
+            return OCRTextResult(
+                text=best_txt,
+                confidence=self._geom_confidence(best_confs),
+                char_confidences=best_confs,
+                hypotheses=[
+                    (t, float(math.exp(max(-12.0, sc - top_sc))))
+                    for sc, t, _ in joint_cands[:3]
+                ],
+            )
+        return OCRTextResult("", 0.0, [])
+
+    def _combine_line_results(self, line_res: list[OCRTextResult]) -> OCRTextResult:
+        if not line_res:
+            return OCRTextResult("", 0.0, [])
+        if len(line_res) == 1:
+            return line_res[0]
+        texts = [r.text for r in line_res if r.text]
+        joined = " ".join(texts).strip()
+        all_confs = [c for r in line_res for c in r.char_confidences]
+        geom = self._geom_confidence(all_confs)
+        combined_hyps: list[tuple[str, float]] = [(joined, 1.0)] if joined else []
+        seen_h: set[str] = {joined.lower()} if joined else set()
+        if len(line_res) == 2:
+            h1 = line_res[0].hypotheses[:2] or ([(line_res[0].text, 1.0)] if line_res[0].text else [])
+            h2 = line_res[1].hypotheses[:2] or ([(line_res[1].text, 1.0)] if line_res[1].text else [])
+            pairs = [
+                (f"{t1} {t2}".strip(), float(p1 * p2))
+                for t1, p1 in h1
+                for t2, p2 in h2
+                if f"{t1} {t2}".strip()
+            ]
+            pairs.sort(key=lambda x: x[1], reverse=True)
+            for txt_p, pr in pairs:
+                if txt_p.lower() not in seen_h:
+                    seen_h.add(txt_p.lower())
+                    combined_hyps.append((txt_p, pr))
+        return OCRTextResult(
+            text=joined,
+            confidence=geom,
+            char_confidences=all_confs,
+            hypotheses=combined_hyps[:3],
+        )
 
     @staticmethod
     def _geom_confidence(char_confs: list[float]) -> float:
@@ -802,7 +1060,7 @@ class ONNXTextRecognizer:
                 )
 
             trie_cands = (
-                self._beam_search_text(raw_probs, trie=trie, beam_width=8)
+                self._beam_search_text(raw_probs, trie=trie, beam_width=6)
                 if trie is not None
                 else []
             )
@@ -911,43 +1169,60 @@ class ONNXTextRecognizer:
         raw_preds = self._run_bucketed_inference(all_strips)
 
         item_results: list[OCRTextResult] = []
-        for start, end in item_strip_spans:
+        fallback_jobs: list[tuple[int, int, int]] = []  # (item_idx, start, end)
+        fallback_strips: list[np.ndarray] = []
+        trie = getattr(self, "_trie", None)
+        for item_idx, (start, end) in enumerate(item_strip_spans):
             if end <= start:
                 item_results.append(OCRTextResult("", 0.0, []))
                 continue
-            line_res = [self._decode_ctc(raw_preds[idx], masked_robux=False) for idx in range(start, end)]
-            if len(line_res) == 1:
-                item_results.append(line_res[0])
-                continue
-            texts = [r.text for r in line_res if r.text]
-            joined = " ".join(texts).strip()
-            all_confs = [c for r in line_res for c in r.char_confidences]
-            geom = self._geom_confidence(all_confs)
-            # Combine top-2 beams across wrapped lines cleanly
-            combined_hyps: list[tuple[str, float]] = [(joined, 1.0)] if joined else []
-            seen_h: set[str] = {joined.lower()} if joined else set()
-            if len(line_res) == 2:
-                h1 = line_res[0].hypotheses[:2] or ([(line_res[0].text, 1.0)] if line_res[0].text else [])
-                h2 = line_res[1].hypotheses[:2] or ([(line_res[1].text, 1.0)] if line_res[1].text else [])
-                pairs = [
-                    (f"{t1} {t2}".strip(), float(p1 * p2))
-                    for t1, p1 in h1
-                    for t2, p2 in h2
-                    if f"{t1} {t2}".strip()
-                ]
-                pairs.sort(key=lambda x: x[1], reverse=True)
-                for txt_p, pr in pairs:
-                    if txt_p.lower() not in seen_h:
-                        seen_h.add(txt_p.lower())
-                        combined_hyps.append((txt_p, pr))
-            item_results.append(
-                OCRTextResult(
-                    text=joined,
-                    confidence=geom,
-                    char_confidences=all_confs,
-                    hypotheses=combined_hyps[:3],
-                )
-            )
+            n_lines = end - start
+            if n_lines == 1:
+                res = self._decode_ctc(raw_preds[start], masked_robux=False)
+            elif n_lines == 2 and getattr(self, "use_beam_search", False) and trie is not None:
+                res = self._decode_multiline_joint([raw_preds[start], raw_preds[start + 1]])
+            else:
+                line_res = [self._decode_ctc(raw_preds[idx], masked_robux=False) for idx in range(start, end)]
+                if len(line_res) == 3 and getattr(self, "use_beam_search", False) and trie is not None:
+                    last_txt = line_res[-1].text
+                    if sum(1 for c in last_txt if c.isdigit()) >= 2:
+                        res = self._decode_multiline_joint([raw_preds[start], raw_preds[start + 1]])
+                    else:
+                        res = self._combine_line_results(line_res)
+                else:
+                    res = self._combine_line_results(line_res)
+            item_results.append(res)
+
+            # Adaptive split-seam fallback only on genuinely legible uncertain crops (skip dark-occluded noise)
+            in_trie = trie is not None and res.text.lower() in trie.exact_lower
+            if item_idx < len(item_name_crops) and 0.20 <= res.confidence < 0.60 and not in_trie:
+                crop = item_name_crops[item_idx]
+                ch, cw = crop.shape[:2]
+                if n_lines >= 2 and (len(res.text) < 4 or res.confidence < 0.52):
+                    fb_s = len(fallback_strips)
+                    fallback_strips.append(crop)
+                    fallback_jobs.append((item_idx, fb_s, fb_s + 1))
+                elif n_lines == 1 and ch >= 26 and (cw / float(max(1, ch))) <= 5.5:
+                    mid = ch // 2
+                    fb_s = len(fallback_strips)
+                    fallback_strips.append(crop[: min(ch, mid + 2), :])
+                    fallback_strips.append(crop[max(0, mid - 2) :, :])
+                    fallback_jobs.append((item_idx, fb_s, fb_s + 2))
+
+        if fallback_strips:
+            fb_preds = self._run_bucketed_inference(fallback_strips)
+            for item_idx, fb_s, fb_e in fallback_jobs:
+                if fb_e - fb_s == 2:
+                    cand = self._decode_multiline_joint([fb_preds[fb_s], fb_preds[fb_s + 1]])
+                else:
+                    cand = self._decode_ctc(fb_preds[fb_s], masked_robux=False)
+                cur = item_results[item_idx]
+                cand_exact = trie is not None and cand.text.lower() in trie.exact_lower
+                cur_exact = trie is not None and cur.text.lower() in trie.exact_lower
+                if (cand_exact and not cur_exact and cand.confidence >= 0.55) or (
+                    cand_exact == cur_exact and cand.confidence > cur.confidence + 0.05 and len(cand.text) >= len(cur.text)
+                ):
+                    item_results[item_idx] = cand
 
         robux_results: list[OCRTextResult] = []
         for idx in robux_indices:

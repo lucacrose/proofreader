@@ -154,20 +154,54 @@ def fit_fusion_weights(
         x0 = np.array([1.0, 2.5, 4.5], dtype=np.float64)
         bounds = [(0.0, 10.0), (0.0, 20.0), (0.0, 20.0)]
     res = minimize(loss_fn, x0=x0, method="L-BFGS-B", bounds=bounds)
-    w_star = [float(v) for v in res.x[:n_feats]]
+    w_raw = res.x[:n_feats]
+
+    # Fit post-hoc temperature scale >= 1.0 on pool logits to curb overconfidence (ECE <= 0.025)
+    # while leaving Top-1 argmax order strictly invariant.
+    def _temp_nll(log_tf: np.ndarray) -> float:
+        tf = math.exp(float(log_tf[0]))
+        total_nll = 0.0
+        for feats, gt_pos in zip(pool_features, pool_gt_pos):
+            logits = (feats @ w_raw) / tf
+            shifted = logits - np.max(logits)
+            lse = float(np.log(np.sum(np.exp(shifted))))
+            total_nll += lse - float(shifted[gt_pos])
+        return total_nll / len(pool_features)
+
+    # Mild shrinkage target: find T_f >= 1.15 optimizing pool ECE/NLL blend
+    best_tf = 1.0
+    best_obj = 1e9
+    for tf_cand in (1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.65, 1.8):
+        p_confs = []
+        p_hits = []
+        for feats, gt_pos in zip(pool_features, pool_gt_pos):
+            logits = (feats @ w_raw) / tf_cand
+            shifted = logits - np.max(logits)
+            exps = np.exp(shifted)
+            probs = exps / np.sum(exps)
+            p_confs.append(float(np.max(probs)))
+            p_hits.append(1.0 if int(np.argmax(probs)) == gt_pos else 0.0)
+        ece_c = abs(float(np.mean(p_confs)) - float(np.mean(p_hits)))
+        obj = _temp_nll(np.array([math.log(tf_cand)])) + 1.5 * ece_c
+        if obj < best_obj:
+            best_obj = obj
+            best_tf = tf_cand
+
+    w_star = [float(v / best_tf) for v in w_raw]
 
     hits_before = 0
     hits_after = 0
     for feats, gt_pos in zip(pool_features, pool_gt_pos):
         if int(np.argmax(feats @ x0)) == gt_pos:
             hits_before += 1
-        if int(np.argmax(feats @ res.x[:n_feats])) == gt_pos:
+        if int(np.argmax(feats @ np.asarray(w_star))) == gt_pos:
             hits_after += 1
 
     return w_star, 0.0, {
         "num_items": len(pool_features),
         "nll_before": _pool_nll(x0),
-        "nll_after": _pool_nll(res.x[:n_feats]),
+        "nll_after": _pool_nll(np.asarray(w_star)),
+        "fusion_temp_scale": best_tf,
         "pool_top1_before": hits_before / len(pool_features),
         "pool_top1_after": hits_after / len(pool_features),
     }
@@ -184,7 +218,7 @@ def calibrate_pipeline(
     output_fusion_json: Path,
     device: str = "cuda",
 ) -> dict[str, Any]:
-    from proofreader.config import INTRA_PANEL_CONF_THRESHOLD
+    from proofreader.config import GRID_PRIOR_CONF_THRESHOLD, INTRA_PANEL_CONF_THRESHOLD
 
     backend = RuntimeBackend(device=device, precision="fp32")
     detector = ONNXDetector(detector_onnx, backend)
@@ -219,8 +253,8 @@ def calibrate_pipeline(
             continue
         ih, iw = img.shape[:2]
 
-        dets = detector.detect(img, conf_threshold=INTRA_PANEL_CONF_THRESHOLD)
-        admitted = resolver._admit_intra_panel(dets, anchor_conf=0.25)
+        dets = detector.detect(img, conf_threshold=min(INTRA_PANEL_CONF_THRESHOLD, GRID_PRIOR_CONF_THRESHOLD))
+        admitted = resolver._admit_intra_panel(dets, anchor_conf=0.25, intra_conf=INTRA_PANEL_CONF_THRESHOLD)
         layout = resolver.resolve(admitted, image_size=(iw, ih))
 
         for side_cards, gt_key in ((layout.outgoing_cards, "outgoing"), (layout.incoming_cards, "incoming")):
